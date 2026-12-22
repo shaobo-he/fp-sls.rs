@@ -43,6 +43,8 @@ fp-sls [options] <file.smt2>
   --initialize-with-random   start from random values (else all 0s)
   --try-real-models          seed search from a Z3 real-relaxation model
   --vns                      use variable-neighborhood search
+  --solve-moves              with --vns: when stuck, solve an unsatisfied assertion
+                             for one variable instead of randomizing all
   --heuristics               use the paper's heuristics (UCB + PAWS + restarts)
   --no-simplify              skip the default z3 simplification (jfs-opt equivalent)
   --elim-eqs                 also preprocess with Z3's solve-eqs tactic
@@ -50,6 +52,13 @@ fp-sls [options] <file.smt2>
   --debug                    log per-step score to stderr
   --stats                    print `steps <n>` to stderr on a sat result
 ```
+
+With `--solve-moves`, a stuck VNS search picks a random unsatisfied assertion and
+computes, for each of its variables, a value that should satisfy it, by inverting the
+operations between the variable and the comparison as if they were exact and also
+trying the two neighboring floats. It takes the value that leaves the best score, even
+if that is lower than before. 10% of the time, or if nothing can be inverted, it gives
+one variable a random value instead. Without the option the search is unchanged.
 
 It prints `sat` (optionally followed by the model) or `unknown`. As an
 incomplete solver it never reports `unsat`.

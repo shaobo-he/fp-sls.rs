@@ -839,6 +839,26 @@ impl FloatingPoint {
         })
     }
 
+    /// The value `n` floats above this one (below, if negative), stopping at the
+    /// infinities. The value must not be NaN.
+    pub fn step(&self, n: i64) -> FloatingPoint {
+        if n == 0 {
+            return self.clone();
+        }
+        let (e, s) = (self.exp_width, self.sig_width);
+        let sign = two_pow(e + s - 1);
+        let max = FloatingPoint::plus_inf(e, s).to_bitvec().value;
+        let bits = self.to_bitvec().value;
+        // Signed count of floats from zero; both zeros are at 0.
+        let position = if self.is_negative() { &sign - bits } else { bits } + n;
+        let bits = if position < 0 {
+            sign + (-position).min(max)
+        } else {
+            position.min(max)
+        };
+        FloatingPoint::from_bitvec(&BitVec::new(e + s, bits), e, s)
+    }
+
     /// Whether two values other than NaN have the same bits.
     #[inline]
     pub fn same_bits(&self, o: &FloatingPoint) -> bool {
@@ -1375,5 +1395,27 @@ mod tests {
                 threads.spawn(move || check_hardware_against_mpfr(100, seed));
             }
         });
+    }
+
+    /// `step` must agree with walking to the next or previous bit pattern.
+    #[test]
+    fn step_counts_floats() {
+        let mut rng = Rng::from_seed(6);
+        for (e, s) in [(3, 5), (5, 11), (8, 24), (11, 53), (15, 113)] {
+            for v in sample_values(e, s, 20, &mut rng).iter().filter(|v| !v.is_nan()) {
+                let (up, down) = (v.step(1), v.step(-1));
+                assert!(if *v == FloatingPoint::plus_inf(e, s) { up == *v } else { up.fp_gt(v) });
+                assert!(if *v == FloatingPoint::minus_inf(e, s) { down == *v } else { down.fp_lt(v) });
+                assert_eq!(v.step(0), *v);
+                assert_eq!(v.step(2), up.step(1));
+                // `==` on numbers, as a step to zero always gives +0
+                assert!(v.fpneg().step(-1).fp_eq(&up.fpneg()), "{v:?}");
+                if !v.is_infinity() && !up.is_zero() && !v.is_zero() {
+                    assert_eq!(up.step(-1), *v);
+                }
+            }
+            let end = FloatingPoint::real_from_f64(1.0, e, s).step(i64::MAX).step(i64::MAX);
+            assert!(!end.is_nan() && end.fp_gt(&FloatingPoint::real_from_f64(1.0, e, s)));
+        }
     }
 }
