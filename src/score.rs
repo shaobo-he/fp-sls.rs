@@ -43,8 +43,13 @@ pub trait ScoreNum:
 {
     fn one() -> Self;
     fn zero() -> Self;
+    fn from_rational(r: &Rational) -> Self;
+    /// For logging.
+    fn to_f64(&self) -> f64;
     /// The exactly-computed distance ratio `num/den`, as a score.
     fn from_ratio(num: Integer, den: Integer) -> Self;
+    /// [`from_ratio`](ScoreNum::from_ratio) for `dist / 2^bits`.
+    fn from_distance(dist: u64, bits: u32) -> Self;
     /// A conjunct count `n`, as a `∧`-mean denominator.
     fn from_count(n: usize) -> Self;
     /// `self · x` — scale a `[0,1]` score by the constant `c`.
@@ -58,8 +63,17 @@ impl ScoreNum for Rational {
     fn zero() -> Self {
         Rational::from(0)
     }
+    fn from_rational(r: &Rational) -> Self {
+        r.clone()
+    }
+    fn to_f64(&self) -> f64 {
+        Rational::to_f64(self)
+    }
     fn from_ratio(num: Integer, den: Integer) -> Self {
         Rational::from((num, den))
+    }
+    fn from_distance(dist: u64, bits: u32) -> Self {
+        Rational::from(dist) >> bits
     }
     fn from_count(n: usize) -> Self {
         Rational::from(n as u32)
@@ -76,8 +90,19 @@ impl ScoreNum for f64 {
     fn zero() -> Self {
         0.0
     }
+    fn from_rational(r: &Rational) -> Self {
+        r.to_f64()
+    }
+    fn to_f64(&self) -> f64 {
+        *self
+    }
     fn from_ratio(num: Integer, den: Integer) -> Self {
         num.to_f64() / den.to_f64()
+    }
+    fn from_distance(dist: u64, bits: u32) -> Self {
+        // Truncate to 53 bits, as `Integer::to_f64` does in `from_ratio`.
+        let extra = (64 - dist.leading_zeros()).saturating_sub(f64::MANTISSA_DIGITS);
+        ((dist >> extra) << extra) as f64 / 2f64.powi(bits as i32)
     }
     fn from_count(n: usize) -> Self {
         n as f64
@@ -136,6 +161,10 @@ fn get_fp_pos(fp: &FloatingPoint) -> Integer {
 }
 
 fn fp_dist_score<S: ScoreNum>(c: &S, fp1: &FloatingPoint, fp2: &FloatingPoint, eq: bool) -> S {
+    if let (Some(p1), Some(p2)) = (fp1.native_position(), fp2.native_position()) {
+        let dist = p1.abs_diff(p2) + u64::from(eq);
+        return c.scale(S::one() - S::from_distance(dist, fp1.exp_width + fp2.sig_width));
+    }
     let mut dist = (get_fp_pos(fp1) - get_fp_pos(fp2)).abs();
     if eq {
         dist += 1;
@@ -151,7 +180,7 @@ fn score_fp_eq_raw<S: ScoreNum>(c: &S, fp1: &FloatingPoint, fp2: &FloatingPoint)
         S::one()
     } else if fp1.is_nan() || fp2.is_nan() {
         S::zero()
-    } else if fp1.to_bitvec().bv_eq(&fp2.to_bitvec()) {
+    } else if fp1.same_bits(fp2) {
         S::one()
     } else {
         // `eq = true` so any non-bit-equal pair scores strictly < 1. Without it,
@@ -169,7 +198,11 @@ fn score_fp_ne_raw<S: ScoreNum>(fp1: &FloatingPoint, fp2: &FloatingPoint) -> S {
     } else if fp1.is_nan() || fp2.is_nan() {
         S::one()
     } else {
-        score_bv_ne(&fp1.to_bitvec(), &fp2.to_bitvec())
+        if fp1.same_bits(fp2) {
+            S::zero()
+        } else {
+            S::one()
+        }
     }
 }
 
@@ -206,7 +239,11 @@ fn score_fp_not_eq<S: ScoreNum>(fp1: &FloatingPoint, fp2: &FloatingPoint) -> S {
     } else if fp1.is_zero() && fp2.is_zero() {
         S::zero()
     } else {
-        score_bv_ne(&fp1.to_bitvec(), &fp2.to_bitvec())
+        if fp1.same_bits(fp2) {
+            S::zero()
+        } else {
+            S::one()
+        }
     }
 }
 
@@ -484,5 +521,41 @@ mod tests {
         assert!(s < one, "(= +0 -0) at c=1 must score < 1, got {s}");
         // genuine (bit-equal) equality still scores exactly 1.
         assert_eq!(score_fp_eq_raw::<Rational>(&one, &pz, &pz), Rational::from(1));
+    }
+
+    /// The hardware-format distances must equal the ones computed with big integers.
+    #[test]
+    fn native_distances_match_big_integers() {
+        let c = Rational::from((1, 2));
+        let mut rng = crate::rng::Rng::from_seed(5);
+        for (e, s) in [(8, 24), (11, 53)] {
+            let mut values = vec![
+                FloatingPoint::initialize(e, s),
+                FloatingPoint::initialize(e, s).fpneg(),
+                FloatingPoint::plus_inf(e, s),
+                FloatingPoint::minus_inf(e, s),
+                FloatingPoint::maximum_subnormal(e, s),
+                FloatingPoint::maximum_normal(e, s).fpneg(),
+            ];
+            for _ in 0..60 {
+                let bv = BitVec::random(e + s, &mut rng);
+                values.push(FloatingPoint::from_bitvec(&bv, e, s));
+            }
+            values.retain(|v| !v.is_nan());
+            for a in &values {
+                for b in &values {
+                    for eq in [false, true] {
+                        let dist = (get_fp_pos(a) - get_fp_pos(b)).abs() + u32::from(eq);
+                        let ratio = |d: &Integer| (d.clone(), two_pow(e + s));
+                        let (n, d) = ratio(&dist);
+                        let exact = c.scale(Rational::one() - Rational::from_ratio(n, d));
+                        assert_eq!(fp_dist_score(&c, a, b, eq), exact);
+                        let (n, d) = ratio(&dist);
+                        let approx = 0.5 * (1.0 - f64::from_ratio(n, d));
+                        assert_eq!(fp_dist_score(&0.5, a, b, eq), approx);
+                    }
+                }
+            }
+        }
     }
 }

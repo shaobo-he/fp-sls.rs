@@ -8,8 +8,9 @@
 //!
 //! Scoring caches a [`Value`] per term node and a [`Rational`] per boolean node,
 //! evaluating each node once (bottom-up: nodes are stored children-before-parents).
-//! The result is identical to the recursive [`crate::score::score`] — verified by
-//! the test at the bottom.
+//! A move then recomputes only the nodes that depend on the changed variable (see
+//! [`Dag::try_move`]). The result is identical to the recursive
+//! [`crate::score::score`] — verified by the tests at the bottom.
 
 use crate::data::bitvec::BitVec;
 use crate::data::fp::{rounding_mode, FloatingPoint};
@@ -22,6 +23,8 @@ use rug::{Integer, Rational};
 use std::collections::HashMap;
 
 type Id = u32;
+/// Index of a variable in a [`Dag`].
+pub type VarId = u32;
 
 /// Term-level operation (mirrors the cases of `eval::eval_list`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,19 +130,59 @@ enum Node {
     BoolTerm(bool, Id),           // bare boolean term (width-1 BV), negated or not
 }
 
+impl Node {
+    /// Whether the node has a value (otherwise it has a score).
+    fn is_term(&self) -> bool {
+        matches!(self, Node::Const(_) | Node::Var(_) | Node::Term(..) | Node::Ite(..))
+    }
+
+    fn for_each_child(&self, mut f: impl FnMut(Id)) {
+        match self {
+            Node::Const(_) | Node::Var(_) | Node::True | Node::False => {}
+            Node::Term(_, ch) | Node::And(ch) | Node::Or(ch) => ch.iter().for_each(|&k| f(k)),
+            Node::Ite(c, a, b) => [*c, *a, *b].into_iter().for_each(f),
+            Node::Pred(_, _, a, b) => [*a, *b].into_iter().for_each(f),
+            Node::BoolTerm(_, t) => f(*t),
+        }
+    }
+}
+
 pub struct Dag {
     nodes: Vec<Node>,
     roots: Vec<Id>,            // top-level asserts
     vars: Vec<String>,         // var index -> name
     assert_vars: Vec<Vec<u32>>, // per assert: the var indices it depends on (sorted)
+    var_nodes: Vec<Id>,         // var index -> its node
+    live: Vec<bool>,            // per node: whether some assert depends on it
+    parents: Vec<Vec<Id>>,      // per node: the live nodes that use it
+    asserts_at: Vec<Vec<u32>>,  // per node: the asserts it is the root of
 }
 
-/// Reusable evaluation buffers (one [`Value`] / [`Rational`] cache slot per node),
-/// so the move-scoring hot loop allocates nothing per neighbor.
-pub struct Scorer {
+/// The value and score of every node under one assignment. A move is scored by
+/// [`Dag::try_move`], which recomputes only the nodes that change and then
+/// restores them.
+pub struct Scorer<S> {
     val: Vec<Option<Value>>,
-    scr: Vec<Option<Rational>>,
-    scr_f64: Vec<Option<f64>>,
+    scr: Vec<Option<S>>,
+    /// Score of each assert.
+    scores: Vec<S>,
+    /// Bit set of the nodes that the current move still has to recompute.
+    dirty: Vec<u64>,
+    undo_val: Vec<(Id, Option<Value>)>,
+    undo_scr: Vec<(Id, Option<S>)>,
+    undo_scores: Vec<(usize, S)>,
+}
+
+impl<S> Scorer<S> {
+    /// Per-assert scores.
+    pub fn scores(&self) -> &[S] {
+        &self.scores
+    }
+
+    /// The asserts whose score the move being tried changes, with their old scores.
+    pub fn changed_scores(&self) -> &[(usize, S)] {
+        &self.undo_scores
+    }
 }
 
 /// `let` scope: term bindings map to a shared node id; boolean bindings are kept
@@ -509,9 +552,41 @@ impl Dag {
             roots,
             vars: b.vars,
             assert_vars: Vec::new(),
+            var_nodes: Vec::new(),
+            live: Vec::new(),
+            parents: Vec::new(),
+            asserts_at: Vec::new(),
         };
         dag.assert_vars = dag.compute_assert_vars();
+        dag.link_nodes();
         dag
+    }
+
+    /// Fill in the tables that moves use to find the nodes they affect.
+    fn link_nodes(&mut self) {
+        let n = self.nodes.len();
+        self.var_nodes = vec![0; self.vars.len()];
+        self.live = vec![false; n];
+        self.parents = vec![Vec::new(); n];
+        self.asserts_at = vec![Vec::new(); n];
+        for (i, &root) in self.roots.iter().enumerate() {
+            self.live[root as usize] = true;
+            self.asserts_at[root as usize].push(i as u32);
+        }
+        // Children have lower ids, so every parent is visited before its children.
+        for (id, node) in self.nodes.iter().enumerate().rev() {
+            if let Node::Var(v) = node {
+                self.var_nodes[*v as usize] = id as Id;
+            }
+            if self.live[id] {
+                node.for_each_child(|k| {
+                    self.live[k as usize] = true;
+                    if self.parents[k as usize].last() != Some(&(id as Id)) {
+                        self.parents[k as usize].push(id as Id);
+                    }
+                });
+            }
+        }
     }
 
     /// For each assert (root), the sorted var indices in its cone.
@@ -568,55 +643,127 @@ impl Dag {
         self.roots.len()
     }
 
-    /// A fresh evaluation buffer for this DAG (reused across move scorings).
-    pub fn scorer(&self) -> Scorer {
-        Scorer {
+    /// Evaluate every node under `asn`, bottom-up.
+    ///
+    /// With `S = f64` only the boolean structure (`∧`-mean / `∨`-max, where
+    /// rational denominators blow up) is approximate; values and atom distances
+    /// stay exact. An all-ones result must then be confirmed with `Rational`.
+    pub fn scorer<S: ScoreNum>(&self, c: &S, asn: &Assignment) -> Scorer<S> {
+        let mut s = Scorer {
             val: vec![None; self.nodes.len()],
             scr: vec![None; self.nodes.len()],
-            scr_f64: vec![None; self.nodes.len()],
+            scores: Vec::new(),
+            dirty: vec![0; self.nodes.len().div_ceil(64)],
+            undo_val: Vec::new(),
+            undo_scr: Vec::new(),
+            undo_scores: Vec::new(),
+        };
+        self.reset(c, asn, &mut s);
+        s
+    }
+
+    /// Re-evaluate every node under a new assignment.
+    pub fn reset<S: ScoreNum>(&self, c: &S, asn: &Assignment, s: &mut Scorer<S>) {
+        for (id, node) in self.nodes.iter().enumerate() {
+            match node {
+                Node::Const(_) if s.val[id].is_some() => {}
+                Node::Var(idx) => {
+                    let name = &self.vars[*idx as usize];
+                    s.val[id] = Some(asn.get(name).expect("var in assignment").clone());
+                }
+                _ if !self.live[id] => {}
+                _ if node.is_term() => s.val[id] = Some(self.node_value(id, &s.val, &s.scr)),
+                _ => s.scr[id] = Some(self.node_score(id, c, &s.val, &s.scr)),
+            }
+        }
+        s.scores.clear();
+        s.scores.extend(self.roots.iter().map(|&r| s.scr[r as usize].clone().expect("root scored")));
+    }
+
+    /// Call `f` on the state after `var := value`, then restore `s`.
+    pub fn try_move<S: ScoreNum, T>(
+        &self,
+        c: &S,
+        var: VarId,
+        value: &Value,
+        s: &mut Scorer<S>,
+        f: impl FnOnce(&Scorer<S>) -> T,
+    ) -> T {
+        self.make_move(c, var, value, s);
+        let result = f(s);
+        for (id, old) in s.undo_val.drain(..) {
+            s.val[id as usize] = old;
+        }
+        for (id, old) in s.undo_scr.drain(..) {
+            s.scr[id as usize] = old;
+        }
+        for (i, old) in s.undo_scores.drain(..) {
+            s.scores[i] = old;
+        }
+        result
+    }
+
+    /// Set `var := value` in `s`, recomputing only what changes.
+    pub fn make_move<S: ScoreNum>(&self, c: &S, var: VarId, value: &Value, s: &mut Scorer<S>) {
+        s.undo_val.clear();
+        s.undo_scr.clear();
+        s.undo_scores.clear();
+        let var_node = self.var_nodes[var as usize];
+        if s.val[var_node as usize].as_ref() == Some(value) {
+            return;
+        }
+        s.undo_val.push((var_node, s.val[var_node as usize].replace(value.clone())));
+        self.mark_parents(var_node, &mut s.dirty);
+        // Parents have higher ids, so one pass in id order recomputes each node
+        // after everything it depends on.
+        let mut word = var_node as usize / 64;
+        while word < s.dirty.len() {
+            if s.dirty[word] == 0 {
+                word += 1;
+                continue;
+            }
+            let i = word * 64 + s.dirty[word].trailing_zeros() as usize;
+            s.dirty[word] &= s.dirty[word] - 1;
+            let id = i as Id;
+            if self.nodes[i].is_term() {
+                let new = Some(self.node_value(i, &s.val, &s.scr));
+                if new == s.val[i] {
+                    continue;
+                }
+                s.undo_val.push((id, std::mem::replace(&mut s.val[i], new)));
+            } else {
+                let new = self.node_score(i, c, &s.val, &s.scr);
+                if Some(&new) == s.scr[i].as_ref() {
+                    continue;
+                }
+                for &a in &self.asserts_at[i] {
+                    let old = std::mem::replace(&mut s.scores[a as usize], new.clone());
+                    s.undo_scores.push((a as usize, old));
+                }
+                s.undo_scr.push((id, s.scr[i].replace(new)));
+            }
+            self.mark_parents(id, &mut s.dirty);
         }
     }
 
-    /// Per-assert scores under `asn`, into the reusable `s` (allocation-free in
-    /// the hot loop). Full bottom-up evaluation: each node computed once.
-    pub fn eval_into(&self, c: &Rational, asn: &Assignment, s: &mut Scorer) -> Vec<Rational> {
-        for id in 0..self.nodes.len() {
-            self.eval_node(id, asn, c, &mut s.val, &mut s.scr);
+    fn mark_parents(&self, id: Id, dirty: &mut [u64]) {
+        for &p in &self.parents[id as usize] {
+            dirty[p as usize / 64] |= 1 << (p % 64);
         }
-        self.roots
-            .iter()
-            .map(|&r| s.scr[r as usize].clone().expect("root scored"))
-            .collect()
     }
 
-    /// Like [`eval_into`] but accumulates the boolean structure in `f64` instead
-    /// of exact `Rational` (the `∧`-mean / `∨`-max aggregation is where rational
-    /// denominators blow up). Atom scores are still computed exactly and then
-    /// converted, so only the *guidance* is approximate — the `== 1.0` it can
-    /// report is verified against the exact path before declaring sat.
-    pub fn eval_into_f64(&self, c: &Rational, asn: &Assignment, s: &mut Scorer) -> Vec<f64> {
-        let c64 = c.to_f64();
-        for id in 0..self.nodes.len() {
-            self.eval_node(id, asn, &c64, &mut s.val, &mut s.scr_f64);
-        }
-        self.roots
-            .iter()
-            .map(|&r| s.scr_f64[r as usize].expect("root scored"))
-            .collect()
-    }
-
-    /// Per-assert scores under `asn` (convenience; allocates a throwaway buffer).
+    /// Per-assert scores under `asn` (convenience; evaluates from scratch).
     pub fn assert_scores(&self, c: &Rational, asn: &Assignment) -> Vec<Rational> {
-        let mut s = self.scorer();
-        self.eval_into(c, asn, &mut s)
+        self.scorer(c, asn).scores
     }
 
-    /// The variable names that assert `i` depends on.
-    pub fn assert_var_names(&self, i: usize) -> Vec<&str> {
-        self.assert_vars[i]
-            .iter()
-            .map(|&v| self.vars[v as usize].as_str())
-            .collect()
+    /// The variables that assert `i` depends on.
+    pub fn assert_vars(&self, i: usize) -> &[VarId] {
+        &self.assert_vars[i]
+    }
+
+    pub fn var_name(&self, var: VarId) -> &str {
+        &self.vars[var as usize]
     }
 
     /// `(assert (= const var))` for every variable reachable in the formula,
@@ -642,69 +789,52 @@ impl Dag {
             .collect()
     }
 
-    /// Evaluate node `id`, assuming all children (lower ids) are already done.
-    /// Generic over the score type `S` ([`Rational`] for the exact path, `f64`
-    /// for `--f64-score`): the *value* computation is identical and exact; only
-    /// the boolean-structure aggregation (`∧`-mean / `∨`-max) runs in `S`.
-    fn eval_node<S: ScoreNum>(
-        &self,
-        id: usize,
-        asn: &Assignment,
-        c: &S,
-        val: &mut [Option<Value>],
-        scr: &mut [Option<S>],
-    ) {
-        let v = |val: &[Option<Value>], i: Id| val[i as usize].clone().expect("child value");
+    /// The value of term node `id`, given its children's values.
+    fn node_value<S: ScoreNum>(&self, id: usize, val: &[Option<Value>], scr: &[Option<S>]) -> Value {
         match &self.nodes[id] {
-            Node::Const(x) => val[id] = Some(x.clone()),
-            Node::Var(idx) => {
-                let name = &self.vars[*idx as usize];
-                val[id] = Some(asn.get(name).expect("var in assignment").clone());
-            }
-            Node::Term(op, ch) => {
-                let r = self.apply_op(*op, ch, val);
-                val[id] = Some(r);
-            }
+            Node::Const(x) => x.clone(),
+            Node::Term(op, ch) => self.apply_op(*op, ch, val),
             Node::Ite(cond, a, b) => {
                 // the boolean condition is true iff its score is exactly 1
                 // (satisfied atoms score exactly one(), preserved by ∧-mean/∨-max
                 // in both Rational and f64), so this select is exact.
-                let taken = if scr[*cond as usize] == Some(S::one()) {
-                    *a
-                } else {
-                    *b
-                };
-                val[id] = Some(v(val, taken));
+                let taken = if scr[*cond as usize] == Some(S::one()) { *a } else { *b };
+                val[taken as usize].clone().expect("child value")
             }
-            Node::True => scr[id] = Some(S::one()),
-            Node::False => scr[id] = Some(S::zero()),
+            _ => unreachable!("not a computed term node"),
+        }
+    }
+
+    /// The score of boolean node `id`, given its children's values and scores.
+    /// Generic over the score type `S` ([`Rational`] for the exact path, `f64`
+    /// for `--f64-score`): term values are exact either way; only the
+    /// boolean-structure aggregation (`∧`-mean / `∨`-max) runs in `S`.
+    fn node_score<S: ScoreNum>(&self, id: usize, c: &S, val: &[Option<Value>], scr: &[Option<S>]) -> S {
+        let v = |i: Id| val[i as usize].as_ref().expect("child value");
+        match &self.nodes[id] {
+            Node::True => S::one(),
+            Node::False => S::zero(),
+            Node::And(ch) if ch.is_empty() => S::one(),
             Node::And(ch) => {
-                if ch.is_empty() {
-                    scr[id] = Some(S::one());
-                } else {
-                    let mut sum = S::zero();
-                    for &k in ch {
-                        sum = sum + scr[k as usize].clone().expect("and child");
-                    }
-                    scr[id] = Some(sum / S::from_count(ch.len()));
+                let mut sum = S::zero();
+                for &k in ch {
+                    sum = sum + scr[k as usize].clone().expect("and child");
                 }
+                sum / S::from_count(ch.len())
             }
             Node::Or(ch) => {
                 let mut m = S::zero();
                 for &k in ch {
-                    let s = scr[k as usize].clone().expect("or child");
-                    if s > m {
-                        m = s;
+                    let s = scr[k as usize].as_ref().expect("or child");
+                    if *s > m {
+                        m = s.clone();
                     }
                 }
-                scr[id] = Some(m);
+                m
             }
-            Node::Pred(kind, neg, a, b) => {
-                scr[id] = Some(score_atom(c, kind.head(), *neg, &v(val, *a), &v(val, *b)));
-            }
-            Node::BoolTerm(neg, t) => {
-                scr[id] = Some(score_bool_value(*neg, &v(val, *t)));
-            }
+            Node::Pred(kind, neg, a, b) => score_atom(c, kind.head(), *neg, v(*a), v(*b)),
+            Node::BoolTerm(neg, t) => score_bool_value(*neg, v(*t)),
+            _ => unreachable!("not a boolean node"),
         }
     }
 
@@ -833,5 +963,93 @@ mod tests {
              (assert (fp.gt (fp.abs x) (fp.neg y)))\n\
              (check-sat)",
         );
+    }
+
+    /// Walk through random single-variable moves: `make_move` and `try_move` must
+    /// agree with a full evaluation, and `try_move` must restore the state.
+    fn check_moves<S: ScoreNum + std::fmt::Debug>(smt: &str) {
+        let cmds = read_all(smt);
+        let var_info = get_var_info(&cmds);
+        let dag = Dag::build(&get_formula(&cmds), &var_info);
+        let c = S::from_rational(&Rational::from((1, 2)));
+        let mut rng = Rng::from_seed(3);
+        let mut asn = randomize_assignment(&var_info, &mut rng);
+        let mut state = dag.scorer(&c, &asn);
+        for step in 0..300 {
+            let id = rng.below(dag.vars.len()) as VarId;
+            let var = dag.var_name(id);
+            let value = match (&asn[var], step % 3) {
+                (Value::FP(f), 0) => Value::FP(f.fpneg()),
+                (Value::FP(f), 1) => {
+                    let near = f.extended_neighbors(&mut rng);
+                    Value::FP(near[rng.below(near.len())].clone())
+                }
+                _ => randomize_assignment(&var_info, &mut rng)[var].clone(),
+            };
+            let mut next = asn.clone();
+            next.insert(var.to_string(), value.clone());
+            let expected = dag.scorer(&c, &next).scores;
+            let before = (state.val.clone(), state.scr.clone(), state.scores.clone());
+            let tried = dag.try_move(&c, id, &value, &mut state, |s| s.scores().to_vec());
+            assert_eq!(tried, expected, "try_move, step {step}");
+            assert!(before == (state.val.clone(), state.scr.clone(), state.scores.clone()));
+            if step % 2 == 0 {
+                dag.make_move(&c, id, &value, &mut state);
+                asn = next;
+                assert_eq!(state.scores(), expected, "make_move, step {step}");
+            }
+            assert!(state.dirty.iter().all(|w| *w == 0));
+        }
+    }
+
+    #[test]
+    fn incremental_moves_match_full_evaluation() {
+        let formulas = [
+            "(declare-fun x () Float32) (declare-fun y () Float32) (declare-fun z () Float64)\n\
+             (assert (or (fp.lt (fp.add RNE x y) x) (and (fp.leq x y) (not (fp.isNaN x)))))\n\
+             (assert (fp.eq (fp.mul RTZ x x) y))\n\
+             (assert (fp.leq ((_ to_fp 11 53) RNE x) (fp.div RNE z (fp.abs z))))\n\
+             (assert (fp.lt x (fp.mul RNE x x)))",
+            "(declare-fun x () Float32) (declare-fun y () Float32)\n\
+             (assert (let ((s (fp.add RNE x y))) (let ((d (fp.sub RTZ s x)))\n\
+               (fp.lt (fp.mul RNE s d) (ite (fp.lt x y) s (fp.neg y))))))\n\
+             (assert (not (and (fp.lt x y) (fp.gt x y))))",
+            "(declare-fun a () (_ BitVec 8)) (declare-fun b () (_ BitVec 8)) (declare-fun p () Bool)\n\
+             (assert (or p (bvult (bvadd a b) a))) (assert (= (bvand a b) b))",
+        ];
+        for smt in formulas {
+            check_moves::<Rational>(smt);
+            check_moves::<f64>(smt);
+        }
+    }
+
+    /// An `ite` must follow its condition even when neither branch changes: the first
+    /// assert has to score like the second if the fourth holds, else like the third.
+    /// (`get_formula` puts the last assert first.)
+    #[test]
+    fn ite_follows_its_condition() {
+        let smt = "(declare-fun x () Float32) (declare-fun y () Float32)\n\
+             (declare-fun z () Float32) (declare-fun w () Float32)\n\
+             (assert (fp.lt (ite (fp.lt x y) z w) (fp.add RNE z w)))\n\
+             (assert (fp.lt z (fp.add RNE z w)))\n\
+             (assert (fp.lt w (fp.add RNE z w)))\n\
+             (assert (fp.lt x y))";
+        let cmds = read_all(smt);
+        let dag = Dag::build(&get_formula(&cmds), &get_var_info(&cmds));
+        let mut rng = Rng::from_seed(5);
+        let small = |rng: &mut Rng| {
+            Value::FP(FloatingPoint::real_from_f64(rng.below(9) as f64 - 4.0, 8, 24))
+        };
+        let asn = ["x", "y", "z", "w"].map(|v| (v.to_string(), small(&mut rng)));
+        let mut state = dag.scorer(&0.5, &asn.into_iter().collect());
+        let mut taken = [0, 0];
+        for _ in 0..500 {
+            dag.make_move(&0.5, rng.below(4) as VarId, &small(&mut rng), &mut state);
+            let [condition, w, z, ite] = state.scores()[..] else { panic!("four asserts") };
+            let holds = condition == 1.0;
+            taken[usize::from(holds)] += 1;
+            assert_eq!(ite, if holds { z } else { w });
+        }
+        assert!(taken.iter().all(|&n| n > 50), "both branches must be taken: {taken:?}");
     }
 }

@@ -11,8 +11,8 @@
 //!
 //! Scoring goes through the hash-consed [`Dag`]: each strategy builds the DAG
 //! once from the formula `f` (collapsing z3's let-sharing — see [`crate::dag`])
-//! and then scores every candidate move against it, mutating the single live
-//! assignment in place rather than cloning it.
+//! and keeps the value and score of every node for the current assignment. A
+//! candidate move recomputes only the nodes it changes, and is then undone.
 
 // Several `argmax`/weight loops index in parallel and must keep "first on ties"
 // semantics, which reads more clearly as an indexed loop than an iterator chain.
@@ -22,7 +22,7 @@ use crate::data::bitvec::BitVec;
 use crate::data::eval::get_value;
 use crate::data::fp::FloatingPoint;
 use crate::data::value::{Assignment, Value};
-use crate::dag::{Dag, Scorer};
+use crate::dag::{Dag, Scorer, VarId};
 use crate::parsing::parse::{bool_type, bv_type, bv_type_width, fp_type, fp_type_widths, Type};
 use crate::rng::Rng;
 use crate::score::ScoreNum;
@@ -147,49 +147,46 @@ fn select_assertion_idx<S: ScoreNum>(scores: &[S]) -> usize {
     best
 }
 
-/// Per-assert scores as if `var := nv`, then restore `asn`. Avoids materializing
-/// a neighbor assignment: the single live assignment is mutated in place and
-/// reverted, and scored against the (cached) DAG.
-fn eval_with_move(
+/// The highest-scoring move (first on ties), if it scores more than `curr`.
+fn best_improving_move<S: ScoreNum>(
     dag: &Dag,
-    c: &Rational,
-    asn: &mut Assignment,
-    sc: &mut Scorer,
-    var: &str,
-    nv: &Value,
-) -> Vec<Rational> {
-    let old = std::mem::replace(
-        asn.get_mut(var).expect("candidate variable present in assignment"),
-        nv.clone(),
-    );
-    let scores = dag.eval_into(c, asn, sc);
-    *asn.get_mut(var).expect("candidate variable present in assignment") = old;
-    scores
+    c: &S,
+    state: &mut Scorer<S>,
+    moves: &[(VarId, Value)],
+    curr: &S,
+    objective: impl Fn(&[S]) -> S,
+) -> Option<usize> {
+    let mut best = None;
+    let mut best_score = curr.clone();
+    for (i, (var, nv)) in moves.iter().enumerate() {
+        let s = dag.try_move(c, *var, nv, state, |after| objective(after.scores()));
+        if s > best_score {
+            best_score = s;
+            best = Some(i);
+        }
+    }
+    best
 }
 
-// ---------- f64 (approximate) scoring variant (`--f64-score`) ----------
-//
-// `average` / `all_satisfied` / `select_assertion_idx` above are generic over
-// `ScoreNum`, so they serve both the exact and f64 paths directly. Only the
-// buffer plumbing — which `eval_into*` to call — differs, hence the thin
-// `eval_with_move_f64` wrapper below (it mirrors `eval_with_move` but routes to
-// the f64 score buffer).
-
-fn eval_with_move_f64(
+/// Set `var := nv` in both the assignment and the scored state.
+fn apply_move<S: ScoreNum>(
     dag: &Dag,
-    c: &Rational,
-    asn: &mut Assignment,
-    sc: &mut Scorer,
-    var: &str,
-    nv: &Value,
-) -> Vec<f64> {
-    let old = std::mem::replace(
-        asn.get_mut(var).expect("candidate variable present in assignment"),
-        nv.clone(),
-    );
-    let scores = dag.eval_into_f64(c, asn, sc);
-    *asn.get_mut(var).expect("candidate variable present in assignment") = old;
-    scores
+    c: &S,
+    state: &mut Scorer<S>,
+    assignment: &mut Assignment,
+    (var, nv): (VarId, Value),
+) {
+    dag.make_move(c, var, &nv, state);
+    *assignment
+        .get_mut(dag.var_name(var))
+        .expect("candidate variable present in assignment") = nv;
+}
+
+/// Whether `assignment` is a model. The scores that guide the search are only a
+/// hint: before `sat` is reported, every assert is evaluated again from scratch
+/// with exact scores.
+fn is_model<S: ScoreNum>(dag: &Dag, c2: &Rational, state: &Scorer<S>, assignment: &Assignment) -> bool {
+    all_satisfied(state.scores()) && all_satisfied(&dag.assert_scores(c2, assignment))
 }
 
 // ---------- WalkSAT-style SLS ----------
@@ -202,72 +199,45 @@ pub fn sls(
     rng: &mut Rng,
 ) -> SolveResult {
     let dag = Dag::build(f, var_info);
-    let mut sc = dag.scorer();
+    let c = &params.c2;
+    let mut state = dag.scorer(c, &assignment);
     for step in 0..params.max_steps {
-        let assert_scores = dag.eval_into(&params.c2, &assignment, &mut sc);
-        if all_satisfied(&assert_scores) {
+        if is_model(&dag, &params.c2, &state, &assignment) {
             if params.stats {
                 eprintln!("steps {step}");
             }
             return SolveResult::Sat(dag.models(&assignment));
         }
 
-        let curr_score = average(&assert_scores);
+        let curr_score = average(state.scores());
         if params.debug {
             eprintln!("[sls] step {step}: score {:.6}", curr_score.to_f64());
         }
-        let cand_idx = select_assertion_idx(&assert_scores);
-        let cand_vars = dag.assert_var_names(cand_idx);
+        let cand_idx = select_assertion_idx(state.scores());
 
         // Extended neighborhood of every candidate variable, as cheap
         // `(var, value)` moves scored in place (no per-neighbor assignment copy).
-        let mut moves: Vec<(&str, Value)> = Vec::new();
-        for &var in &cand_vars {
-            let val = get_value(&assignment, var).clone();
-            for nv in extended_neighbor_values(&val, rng) {
-                moves.push((var, nv));
-            }
+        let mut moves: Vec<(VarId, Value)> = Vec::new();
+        for &var in dag.assert_vars(cand_idx) {
+            let val = get_value(&assignment, dag.var_name(var));
+            moves.extend(extended_neighbor_values(val, rng).into_iter().map(|nv| (var, nv)));
         }
 
-        if moves.is_empty() {
-            assignment = randomize_assignment(var_info, rng);
-            continue;
-        }
-
-        let chosen: Option<usize> = if rng.coin_flip(params.wp) {
+        let chosen = if moves.is_empty() {
+            None
+        } else if rng.coin_flip(params.wp) {
             // Random walk: take any neighbor regardless of score.
             Some(rng.below(moves.len()))
         } else {
-            // Highest-scoring move (first on ties), scored via mutate-and-revert.
-            let mut best = 0;
-            let mut best_score = average(&eval_with_move(
-                &dag, &params.c2, &mut assignment, &mut sc, moves[0].0, &moves[0].1,
-            ));
-            for i in 1..moves.len() {
-                let s = average(&eval_with_move(
-                    &dag, &params.c2, &mut assignment, &mut sc, moves[i].0, &moves[i].1,
-                ));
-                if s > best_score {
-                    best_score = s;
-                    best = i;
-                }
-            }
-            if best_score > curr_score {
-                Some(best)
-            } else {
-                None
-            }
+            best_improving_move(&dag, c, &mut state, &moves, &curr_score, average)
         };
 
         match chosen {
-            Some(i) => {
-                let var = moves[i].0;
-                let nv = moves[i].1.clone();
-                *assignment
-                    .get_mut(var)
-                    .expect("candidate variable present in assignment") = nv;
+            Some(i) => apply_move(&dag, c, &mut state, &mut assignment, moves.swap_remove(i)),
+            None => {
+                assignment = randomize_assignment(var_info, rng);
+                dag.reset(c, &assignment, &mut state);
             }
-            None => assignment = randomize_assignment(var_info, rng),
         }
     }
     SolveResult::Unknown
@@ -279,145 +249,59 @@ pub fn sls_vns(
     var_info: &VarInfo,
     f: &Sexp,
     params: &Params,
+    assignment: Assignment,
+    rng: &mut Rng,
+) -> SolveResult {
+    if params.f64_score {
+        sls_vns_with::<f64>(var_info, f, params, assignment, rng)
+    } else {
+        sls_vns_with::<Rational>(var_info, f, params, assignment, rng)
+    }
+}
+
+/// [`sls_vns`] guided by scores of type `S`.
+fn sls_vns_with<S: ScoreNum>(
+    var_info: &VarInfo,
+    f: &Sexp,
+    params: &Params,
     mut assignment: Assignment,
     rng: &mut Rng,
 ) -> SolveResult {
     let dag = Dag::build(f, var_info);
-    let mut sc = dag.scorer();
+    let c = &S::from_rational(&params.c2);
+    let mut state = dag.scorer(c, &assignment);
     let nc = 3u32;
     let mut ni = 1u32;
     for step in 0..params.max_steps {
-        if params.f64_score {
-            // ---- approximate f64-guided step (sat confirmed exactly) ----
-            let assert_scores = dag.eval_into_f64(&params.c2, &assignment, &mut sc);
-            if all_satisfied(&assert_scores)
-                && all_satisfied(&dag.eval_into(&params.c2, &assignment, &mut sc))
-            {
-                if params.stats {
-                    eprintln!("steps {step}");
-                }
-                return SolveResult::Sat(dag.models(&assignment));
-            }
-            let curr_score = average(&assert_scores);
-            if params.debug {
-                eprintln!("[vns] step {step} (ni={ni}): score {curr_score:.6}");
-            }
-            let cand_idx = select_assertion_idx(&assert_scores);
-            let cand_vars = dag.assert_var_names(cand_idx);
-            let mut moves: Vec<(&str, Value)> = Vec::new();
-            for &var in &cand_vars {
-                let val = get_value(&assignment, var).clone();
-                for nv in vns_neighbor_values(&val, ni, rng) {
-                    moves.push((var, nv));
-                }
-            }
-            let improving: Option<usize> = if moves.is_empty() {
-                None
-            } else {
-                let mut best = 0;
-                let mut best_score = average(&eval_with_move_f64(
-                    &dag, &params.c2, &mut assignment, &mut sc, moves[0].0, &moves[0].1,
-                ));
-                for i in 1..moves.len() {
-                    let s = average(&eval_with_move_f64(
-                        &dag, &params.c2, &mut assignment, &mut sc, moves[i].0, &moves[i].1,
-                    ));
-                    if s > best_score {
-                        best_score = s;
-                        best = i;
-                    }
-                }
-                if best_score > curr_score {
-                    Some(best)
-                } else {
-                    None
-                }
-            };
-            match improving {
-                Some(i) => {
-                    let var = moves[i].0;
-                    let nv = moves[i].1.clone();
-                    *assignment
-                        .get_mut(var)
-                        .expect("candidate variable present in assignment") = nv;
-                    ni = 1;
-                }
-                None => {
-                    let new_ni = ni + 1;
-                    if new_ni > nc {
-                        assignment = randomize_assignment(var_info, rng);
-                        ni = 1;
-                    } else {
-                        ni = new_ni;
-                    }
-                }
-            }
-            continue;
-        }
-
-        let assert_scores = dag.eval_into(&params.c2, &assignment, &mut sc);
-        if all_satisfied(&assert_scores) {
+        if is_model(&dag, &params.c2, &state, &assignment) {
             if params.stats {
                 eprintln!("steps {step}");
             }
             return SolveResult::Sat(dag.models(&assignment));
         }
 
-        let curr_score = average(&assert_scores);
+        let curr_score = average(state.scores());
         if params.debug {
             eprintln!("[vns] step {step} (ni={ni}): score {:.6}", curr_score.to_f64());
         }
-        let cand_idx = select_assertion_idx(&assert_scores);
-        let cand_vars = dag.assert_var_names(cand_idx);
+        let cand_idx = select_assertion_idx(state.scores());
 
-        let mut moves: Vec<(&str, Value)> = Vec::new();
-        for &var in &cand_vars {
-            let val = get_value(&assignment, var).clone();
-            for nv in vns_neighbor_values(&val, ni, rng) {
-                moves.push((var, nv));
-            }
+        let mut moves: Vec<(VarId, Value)> = Vec::new();
+        for &var in dag.assert_vars(cand_idx) {
+            let val = get_value(&assignment, dag.var_name(var));
+            moves.extend(vns_neighbor_values(val, ni, rng).into_iter().map(|nv| (var, nv)));
         }
 
-        let improving: Option<usize> = if moves.is_empty() {
-            None
-        } else {
-            let mut best = 0;
-            let mut best_score = average(&eval_with_move(
-                &dag, &params.c2, &mut assignment, &mut sc, moves[0].0, &moves[0].1,
-            ));
-            for i in 1..moves.len() {
-                let s = average(&eval_with_move(
-                    &dag, &params.c2, &mut assignment, &mut sc, moves[i].0, &moves[i].1,
-                ));
-                if s > best_score {
-                    best_score = s;
-                    best = i;
-                }
-            }
-            if best_score > curr_score {
-                Some(best)
-            } else {
-                None
-            }
-        };
-
-        match improving {
+        match best_improving_move(&dag, c, &mut state, &moves, &curr_score, average) {
             Some(i) => {
-                let var = moves[i].0;
-                let nv = moves[i].1.clone();
-                *assignment
-                    .get_mut(var)
-                    .expect("candidate variable present in assignment") = nv;
+                apply_move(&dag, c, &mut state, &mut assignment, moves.swap_remove(i));
                 ni = 1;
             }
+            None if ni < nc => ni += 1, // same assignment, next neighborhood
             None => {
-                let new_ni = ni + 1;
-                if new_ni > nc {
-                    assignment = randomize_assignment(var_info, rng);
-                    ni = 1;
-                } else {
-                    ni = new_ni; // same assignment, next neighborhood
-                }
+                assignment = randomize_assignment(var_info, rng);
+                dag.reset(c, &assignment, &mut state);
+                ni = 1;
             }
         }
     }
@@ -494,7 +378,8 @@ pub fn sls_heuristics(
     rng: &mut Rng,
 ) -> SolveResult {
     let dag = Dag::build(f, var_info);
-    let mut sc = dag.scorer();
+    let c = &params.c2;
+    let mut state = dag.scorer(c, &initial);
     let n = dag.num_asserts();
     let mut weights = vec![Rational::from(1); n];
     let mut selected = vec![0u64; n];
@@ -508,77 +393,48 @@ pub fn sls_heuristics(
         let mut assignment = first
             .take()
             .unwrap_or_else(|| randomize_assignment(var_info, rng));
+        dag.reset(c, &assignment, &mut state);
 
         for _ in 0..round_steps {
             moves += 1;
-            let assert_scores = dag.eval_into(&params.c2, &assignment, &mut sc);
-            if all_satisfied(&assert_scores) {
+            if is_model(&dag, &params.c2, &state, &assignment) {
                 if params.stats {
                     eprintln!("steps {moves}");
                 }
                 return SolveResult::Sat(dag.models(&assignment));
             }
 
-            let cand_idx = select_assertion_ucb(&assert_scores, &selected, moves);
+            let cand_idx = select_assertion_ucb(state.scores(), &selected, moves);
             selected[cand_idx] += 1;
-            let curr_w = weighted_score(&weights, &assert_scores);
+            let curr_w = weighted_score(&weights, state.scores());
             if params.debug {
                 eprintln!("[heur] move {moves} round {round}: wscore {:.4}", curr_w.to_f64());
             }
-            let cand_vars = dag.assert_var_names(cand_idx);
 
-            let mut moves_list: Vec<(&str, Value)> = Vec::new();
-            for &var in &cand_vars {
-                let val = get_value(&assignment, var).clone();
-                for nv in extended_neighbor_values(&val, rng) {
-                    moves_list.push((var, nv));
-                }
+            let mut moves_list: Vec<(VarId, Value)> = Vec::new();
+            for &var in dag.assert_vars(cand_idx) {
+                let val = get_value(&assignment, dag.var_name(var));
+                moves_list.extend(extended_neighbor_values(val, rng).into_iter().map(|nv| (var, nv)));
             }
 
-            let chosen: Option<usize> = if moves_list.is_empty() {
+            let chosen = if moves_list.is_empty() {
                 None
             } else if rng.coin_flip(params.wp) {
                 Some(rng.below(moves_list.len()))
             } else {
-                let mut best = 0;
-                let mut best_w = weighted_score(
-                    &weights,
-                    &eval_with_move(
-                        &dag, &params.c2, &mut assignment, &mut sc, moves_list[0].0,
-                        &moves_list[0].1,
-                    ),
-                );
-                for i in 1..moves_list.len() {
-                    let w = weighted_score(
-                        &weights,
-                        &eval_with_move(
-                            &dag, &params.c2, &mut assignment, &mut sc, moves_list[i].0,
-                            &moves_list[i].1,
-                        ),
-                    );
-                    if w > best_w {
-                        best_w = w;
-                        best = i;
-                    }
-                }
-                if best_w > curr_w {
-                    Some(best)
-                } else {
-                    None
-                }
+                best_improving_move(&dag, c, &mut state, &moves_list, &curr_w, |scores| {
+                    weighted_score(&weights, scores)
+                })
             };
 
             match chosen {
                 Some(i) => {
-                    let var = moves_list[i].0;
-                    let nv = moves_list[i].1.clone();
-                    *assignment
-                        .get_mut(var)
-                        .expect("candidate variable present in assignment") = nv;
+                    apply_move(&dag, c, &mut state, &mut assignment, moves_list.swap_remove(i))
                 }
                 None => {
                     // PAWS weight update on randomization.
                     let one = Rational::from(1);
+                    let assert_scores = state.scores();
                     if rng.coin_flip(1.0 - SMOOTH_SP) {
                         for i in 0..n {
                             if assert_scores[i] < one {
@@ -594,6 +450,7 @@ pub fn sls_heuristics(
                         }
                     }
                     assignment = randomize_assignment(var_info, rng);
+                    dag.reset(c, &assignment, &mut state);
                 }
             }
         }
