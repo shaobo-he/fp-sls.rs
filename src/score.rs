@@ -558,4 +558,20 @@ mod tests {
             }
         }
     }
+
+    /// Formats without a hardware type take the general path, whatever their width.
+    #[test]
+    fn distances_in_other_formats() {
+        for (e, s) in [(3, 5), (5, 11), (15, 113), (19, 237)] {
+            let one = FloatingPoint::real_from_f64(1.0, e, s);
+            let next = {
+                let bits = one.to_bitvec().bvadd(&BitVec::new(e + s, Integer::from(1)));
+                FloatingPoint::from_bitvec(&bits, e, s)
+            };
+            // one float apart, plus one because `<` is strict
+            let expected = Rational::one() - Rational::from_ratio(Integer::from(2), two_pow(e + s));
+            assert_eq!(score_fplt(&Rational::one(), &next, &one), expected);
+            assert_eq!(score_fplt(&Rational::one(), &one, &next), Rational::one());
+        }
+    }
 }
