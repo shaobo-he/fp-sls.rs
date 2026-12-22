@@ -828,8 +828,9 @@ impl FloatingPoint {
     /// (both zeros are at 0), for the hardware formats. The value must not be NaN.
     #[inline]
     pub fn native_position(&self) -> Option<i64> {
-        let sign = 1u64 << (self.exp_width + self.sig_width - 1);
         self.native_bits().map(|bits| {
+            // Only valid here: other formats can be wider than 64 bits.
+            let sign = 1u64 << (self.exp_width + self.sig_width - 1);
             if bits & sign == 0 {
                 bits as i64
             } else {
