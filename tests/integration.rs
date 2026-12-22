@@ -24,6 +24,7 @@ fn params(step: usize) -> Params {
         debug: false,
         stats: false,
         f64_score: false,
+        solve_moves: false,
     }
 }
 
@@ -110,12 +111,15 @@ fn vns_and_heuristics_also_solve() {
     let formula = prepare_formula(&cmds);
     let var_info = get_var_info(&cmds);
 
-    let mut rng = Rng::from_seed(1);
-    let init = fp_sls::sls::initialize_assignment(&var_info);
-    let r = sls_vns(&var_info, &formula, &params(20_000), init, &mut rng);
-    assert!(r.is_sat(), "vns failed to solve incorrect_reordering");
-    if let SolveResult::Sat(m) = r {
-        assert_model_valid(&path, &m);
+    for (f64_score, solve_moves) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut rng = Rng::from_seed(1);
+        let init = fp_sls::sls::initialize_assignment(&var_info);
+        let params = Params { f64_score, solve_moves, ..params(20_000) };
+        let r = sls_vns(&var_info, &formula, &params, init, &mut rng);
+        assert!(r.is_sat(), "vns failed (f64_score {f64_score}, solve_moves {solve_moves})");
+        if let SolveResult::Sat(m) = r {
+            assert_model_valid(&path, &m);
+        }
     }
 
     let mut rng = Rng::from_seed(1);

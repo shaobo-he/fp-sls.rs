@@ -26,6 +26,7 @@ struct Options {
     try_real_models: bool,
     vns: bool,
     heuristics: bool,
+    solve_moves: bool,
     simplify: bool,
     elim_eqs: bool,
     print_models: bool,
@@ -46,6 +47,7 @@ impl Default for Options {
             try_real_models: false,
             vns: false,
             heuristics: false,
+            solve_moves: false,
             simplify: true,
             elim_eqs: false,
             print_models: false,
@@ -70,6 +72,8 @@ options:
   --initialize-with-random   start from random values (else all 0s)
   --try-real-models          seed search from a Z3 real-relaxation model
   --vns                      use variable-neighborhood search
+  --solve-moves              with --vns: when stuck, solve an unsatisfied assertion
+                             for one variable instead of randomizing all
   --heuristics               use the paper's heuristics (UCB + PAWS weights + restarts)
   --no-simplify              skip the default z3 simplification (jfs-opt equivalent)
   --elim-eqs                 also preprocess with Z3's solve-eqs tactic
@@ -151,6 +155,7 @@ fn parse_args() -> Result<Options, String> {
             "--try-real-models" => opts.try_real_models = true,
             "--vns" => opts.vns = true,
             "--heuristics" => opts.heuristics = true,
+            "--solve-moves" => opts.solve_moves = true,
             "--no-simplify" => opts.simplify = false,
             "--simplify" => opts.simplify = true,
             "--elim-eqs" => opts.elim_eqs = true,
@@ -168,6 +173,9 @@ fn parse_args() -> Result<Options, String> {
                 opts.file = Some(other.to_string());
             }
         }
+    }
+    if opts.solve_moves && (!opts.vns || opts.heuristics) {
+        return Err("--solve-moves needs --vns and does not work with --heuristics".into());
     }
     Ok(opts)
 }
@@ -286,6 +294,7 @@ fn solve(
         debug: opts.debug,
         stats: opts.stats,
         f64_score: opts.f64_score,
+        solve_moves: opts.solve_moves,
     };
 
     // Run the chosen strategy on a (possibly mode-substituted) formula.

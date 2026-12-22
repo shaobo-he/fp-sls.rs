@@ -4,7 +4,9 @@
 //!   * [`sls`] — the WalkSAT-style search with extended bit-vector / FP
 //!     neighborhoods and a random-walk diversification probability `wp`;
 //!   * [`sls_vns`] — variable-neighborhood search cycling through the three
-//!     FP move kinds (sign flip / exponent / significand).
+//!     FP move kinds (sign flip / exponent / significand). With `solve_moves` it
+//!     leaves a local optimum by propagation ([`Dag::solve_for`]) instead of
+//!     randomizing the whole assignment.
 //!
 //! Both are written as explicit loops (the Racket version recurses; Rust would
 //! overflow the stack for large `max_steps`).
@@ -57,6 +59,10 @@ pub struct Params {
     /// When set, guide the search with approximate `f64` scores instead of exact
     /// `Rational` (sat is still confirmed exactly). `--f64-score`.
     pub f64_score: bool,
+    /// Only for [`sls_vns`]: at a local optimum, set one variable to a value that
+    /// satisfies a random unsatisfied assertion, instead of randomizing the whole
+    /// assignment. `--solve-moves`.
+    pub solve_moves: bool,
 }
 
 // ---------- assignment construction ----------
@@ -245,6 +251,57 @@ pub fn sls(
 
 // ---------- variable-neighborhood search ----------
 
+/// How often `--solve-moves` randomizes one variable instead of solving for one, so
+/// that every value stays reachable.
+const SOLVE_RANDOM: f64 = 0.1;
+
+/// The `--solve-moves` step at a local optimum: pick a random unsatisfied assertion and,
+/// among the values that should satisfy it for one of its variables, the one that leaves
+/// the best score, even if that is lower than now. Falls back to a random value for one
+/// variable. `None` if the assertion has no variables.
+fn solve_move<S: ScoreNum>(
+    dag: &Dag,
+    c: &S,
+    state: &mut Scorer<S>,
+    rng: &mut Rng,
+) -> Option<(VarId, Value)> {
+    let open: Vec<usize> =
+        (0..dag.num_asserts()).filter(|&i| state.scores()[i] < S::one()).collect();
+    if open.is_empty() {
+        return None; // only `f64` rounding can cause this during the search
+    }
+    let target = open[rng.below(open.len())];
+    let vars = dag.assert_vars(target);
+    if vars.is_empty() {
+        return None;
+    }
+    let mut best: Option<(S, VarId, Value)> = None;
+    if !rng.coin_flip(SOLVE_RANDOM) {
+        for &var in vars {
+            for value in dag.solve_for(target, var, state, rng) {
+                if value == *dag.var_value(var, state) {
+                    continue;
+                }
+                let score = dag.try_move(c, var, &value, state, |after| average(after.scores()));
+                if best.as_ref().is_none_or(|(s, ..)| score > *s) {
+                    best = Some((score, var, value));
+                }
+            }
+        }
+    }
+    Some(match best {
+        Some((_, var, value)) => (var, value),
+        None => {
+            let var = vars[rng.below(vars.len())];
+            let value = match dag.var_value(var, state) {
+                Value::BV(b) => Value::BV(BitVec::random(b.width, rng)),
+                Value::FP(f) => Value::FP(FloatingPoint::random(f.exp_width, f.sig_width, rng)),
+            };
+            (var, value)
+        }
+    })
+}
+
 pub fn sls_vns(
     var_info: &VarInfo,
     f: &Sexp,
@@ -299,8 +356,15 @@ fn sls_vns_with<S: ScoreNum>(
             }
             None if ni < nc => ni += 1, // same assignment, next neighborhood
             None => {
-                assignment = randomize_assignment(var_info, rng);
-                dag.reset(c, &assignment, &mut state);
+                let solved =
+                    if params.solve_moves { solve_move(&dag, c, &mut state, rng) } else { None };
+                match solved {
+                    Some(mv) => apply_move(&dag, c, &mut state, &mut assignment, mv),
+                    None => {
+                        assignment = randomize_assignment(var_info, rng);
+                        dag.reset(c, &assignment, &mut state);
+                    }
+                }
                 ni = 1;
             }
         }
