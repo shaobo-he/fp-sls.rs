@@ -16,6 +16,7 @@ use crate::data::bitvec::BitVec;
 use crate::data::fp::{rounding_mode, FloatingPoint};
 use crate::data::value::{Assignment, Value};
 use crate::parsing::parse::Type;
+use crate::rng::Rng;
 use crate::score::{score_atom, score_bool_value, ScoreNum};
 use crate::sexp::Sexp;
 use rug::float::Round;
@@ -156,6 +157,7 @@ pub struct Dag {
     live: Vec<bool>,            // per node: whether some assert depends on it
     parents: Vec<Vec<Id>>,      // per node: the live nodes that use it
     asserts_at: Vec<Vec<u32>>,  // per node: the asserts it is the root of
+    node_vars: Vec<Vec<u64>>,   // per node: bit set of the variables it depends on
 }
 
 /// The value and score of every node under one assignment. A move is scored by
@@ -556,6 +558,7 @@ impl Dag {
             live: Vec::new(),
             parents: Vec::new(),
             asserts_at: Vec::new(),
+            node_vars: Vec::new(),
         };
         dag.assert_vars = dag.compute_assert_vars();
         dag.link_nodes();
@@ -572,6 +575,18 @@ impl Dag {
         for (i, &root) in self.roots.iter().enumerate() {
             self.live[root as usize] = true;
             self.asserts_at[root as usize].push(i as u32);
+        }
+        for node in &self.nodes {
+            let mut vars = vec![0; self.vars.len().div_ceil(64)];
+            if let Node::Var(v) = node {
+                vars[*v as usize / 64] |= 1 << (v % 64);
+            }
+            node.for_each_child(|k| {
+                for (all, of_child) in vars.iter_mut().zip(&self.node_vars[k as usize]) {
+                    *all |= of_child;
+                }
+            });
+            self.node_vars.push(vars);
         }
         // Children have lower ids, so every parent is visited before its children.
         for (id, node) in self.nodes.iter().enumerate().rev() {
@@ -757,6 +772,145 @@ impl Dag {
         self.scorer(c, asn).scores
     }
 
+    /// Whether node `id` depends on `var`.
+    fn uses(&self, id: Id, var: VarId) -> bool {
+        self.node_vars[id as usize][var as usize / 64] >> (var % 64) & 1 == 1
+    }
+
+    /// Values for `var` that should satisfy assert `i` while the other variables
+    /// keep theirs, found by inverting the operations from an unsatisfied FP
+    /// comparison down to `var`. Each operation is inverted as if it were exact, and
+    /// the two neighbors of the result make up for rounding: for one operation, if
+    /// `x op s = t` has a solution, then the exact inverse rounded up or down is one,
+    /// except in trivial cases (Brain et al., CAV 2019). `var` occurring more than once
+    /// also makes the result approximate. Empty if some operation on the way has no
+    /// inverse.
+    pub fn solve_for<S: ScoreNum>(
+        &self,
+        i: usize,
+        var: VarId,
+        s: &Scorer<S>,
+        rng: &mut Rng,
+    ) -> Vec<Value> {
+        let Some(solution) = self.solve_atom(i, var, s, rng).filter(|v| !v.is_nan()) else {
+            return Vec::new();
+        };
+        [0, 1, -1].into_iter().map(|n| Value::FP(solution.step(n))).collect()
+    }
+
+    fn solve_atom<S: ScoreNum>(
+        &self,
+        i: usize,
+        var: VarId,
+        s: &Scorer<S>,
+        rng: &mut Rng,
+    ) -> Option<FloatingPoint> {
+        let mut id = self.roots[i];
+        while let Node::And(ch) | Node::Or(ch) = &self.nodes[id as usize] {
+            let unsatisfied = |k: Id| s.scr[k as usize].as_ref().is_some_and(|x| *x < S::one());
+            let open: Vec<Id> =
+                ch.iter().copied().filter(|&k| self.uses(k, var) && unsatisfied(k)).collect();
+            if open.is_empty() {
+                return None;
+            }
+            id = open[rng.below(open.len())];
+        }
+        let Node::Pred(kind, neg, a, b) = &self.nodes[id as usize] else {
+            return None;
+        };
+        // Move the side that depends on `var` relative to the other one.
+        let move_left = match (self.uses(*a, var), self.uses(*b, var)) {
+            (true, true) => rng.coin_flip(0.5),
+            (left, _) => left,
+        };
+        let (side, other) = if move_left { (*a, *b) } else { (*b, *a) };
+        let Some(Value::FP(bound)) = &s.val[other as usize] else {
+            return None;
+        };
+        if bound.is_nan() {
+            return None;
+        }
+        // Where `a` must lie: below (-1), at (0) or above (1) `b`, and by how many floats.
+        let (direction, gap) = match (kind, neg) {
+            (Atom::FpLt, false) | (Atom::FpGeq, true) => (-1, 1),
+            (Atom::FpLeq, false) | (Atom::FpGt, true) => (-1, 0),
+            (Atom::FpGt, false) | (Atom::FpLeq, true) => (1, 1),
+            (Atom::FpGeq, false) | (Atom::FpLt, true) => (1, 0),
+            (Atom::FpEq | Atom::Eq, false) => (0, 0),
+            (Atom::FpEq | Atom::Eq, true) => (if rng.coin_flip(0.5) { 1 } else { -1 }, 1),
+            (Atom::BvUlt, _) => return None,
+        };
+        let direction = if move_left { direction } else { -direction };
+        self.invert(side, bound.step(direction * gap), var, s, rng)
+    }
+
+    /// A value for `var` that should give node `id` the value `target`.
+    fn invert<S: ScoreNum>(
+        &self,
+        mut id: Id,
+        mut target: FloatingPoint,
+        var: VarId,
+        s: &Scorer<S>,
+        rng: &mut Rng,
+    ) -> Option<FloatingPoint> {
+        const RNE: Round = Round::Nearest;
+        let value = |id: Id| s.val[id as usize].as_ref().expect("child value");
+        loop {
+            if target.is_nan() {
+                return None;
+            }
+            let (op, ch) = match &self.nodes[id as usize] {
+                Node::Var(_) => return Some(target),
+                Node::Ite(cond, a, b) => {
+                    // as in `node_value`, the condition holds iff its score is one
+                    id = if s.scr[*cond as usize] == Some(S::one()) { *a } else { *b };
+                    if !self.uses(id, var) {
+                        return None;
+                    }
+                    continue;
+                }
+                Node::Term(op, ch) => (*op, ch),
+                _ => return None,
+            };
+            let k = match ch[..] {
+                [a, b] if self.uses(a, var) && self.uses(b, var) => rng.below(2),
+                [a, _] if !self.uses(a, var) => 1,
+                _ => 0,
+            };
+            let Value::FP(old) = value(ch[k]) else {
+                return None;
+            };
+            // The other operand, or `old` itself for a unary operation.
+            let other = value(ch[ch.len() - 1 - k]).as_fp();
+            let (x, first) = (&target, k == 0);
+            target = match op {
+                // `x - x` and `x / x` do not depend on `x` (NaN aside)
+                Op::FpSub(_) | Op::FpDiv(_) if ch[0] == ch[1] => return None,
+                Op::FpAdd(_) if ch[0] == ch[1] => {
+                    x.fpdiv(&FloatingPoint::real_from_f64(2.0, x.exp_width, x.sig_width), RNE)
+                }
+                Op::FpMul(_) if ch[0] == ch[1] => {
+                    let root = x.fpsqrt(RNE);
+                    if old.is_negative() { root.fpneg() } else { root }
+                }
+                Op::FpAdd(_) => x.fpsub(other, RNE),
+                Op::FpSub(_) if first => x.fpadd(other, RNE),
+                Op::FpSub(_) => other.fpsub(x, RNE),
+                Op::FpMul(_) => x.fpdiv(other, RNE),
+                Op::FpDiv(_) if first => x.fpmul(other, RNE),
+                Op::FpDiv(_) => other.fpdiv(x, RNE),
+                Op::FpSqrt(_) if !x.is_negative() => x.fpmul(x, RNE),
+                Op::FpNeg => x.fpneg(),
+                Op::FpAbs if !x.is_negative() => {
+                    if old.is_negative() { x.fpneg() } else { x.clone() }
+                }
+                Op::ToFp(..) => x.fpconv(old.exp_width, old.sig_width, RNE),
+                _ => return None,
+            };
+            id = ch[k];
+        }
+    }
+
     /// The variables that assert `i` depends on.
     pub fn assert_vars(&self, i: usize) -> &[VarId] {
         &self.assert_vars[i]
@@ -764,6 +918,11 @@ impl Dag {
 
     pub fn var_name(&self, var: VarId) -> &str {
         &self.vars[var as usize]
+    }
+
+    /// The value of `var` in `s`.
+    pub fn var_value<'s, S>(&self, var: VarId, s: &'s Scorer<S>) -> &'s Value {
+        s.val[self.var_nodes[var as usize] as usize].as_ref().expect("variable has a value")
     }
 
     /// `(assert (= const var))` for every variable reachable in the formula,
@@ -874,7 +1033,6 @@ mod tests {
     use super::*;
     use crate::parsing::parse::{get_assertions, get_formula, get_var_info, prepare_formula};
     use crate::parsing::reader::read_all;
-    use crate::rng::Rng;
     use crate::score::score;
     use crate::sls::randomize_assignment;
 
@@ -1051,5 +1209,126 @@ mod tests {
             assert_eq!(ite, if holds { z } else { w });
         }
         assert!(taken.iter().all(|&n| n > 50), "both branches must be taken: {taken:?}");
+    }
+
+    /// The DAG of `(assert f)` over the variables x, y, z, of format `(e, s)`, and their ids.
+    fn xyz_dag(f: &str, (e, s): (u32, u32)) -> (Dag, [VarId; 3]) {
+        let decl = |v| format!("(declare-fun {v} () (_ FloatingPoint {e} {s}))");
+        let cmds = read_all(&format!("{} {} {}\n(assert {f})", decl("x"), decl("y"), decl("z")));
+        let dag = Dag::build(&get_formula(&cmds), &get_var_info(&cmds));
+        let ids = ["x", "y", "z"].map(|v| (0..3).find(|&i| dag.var_name(i) == v).unwrap());
+        (dag, ids)
+    }
+
+    fn xyz_state(dag: &Dag, values: [FloatingPoint; 3]) -> Scorer<f64> {
+        let names = ["x", "y", "z"].map(String::from);
+        dag.scorer(&0.5, &names.into_iter().zip(values.map(Value::FP)).collect())
+    }
+
+    fn satisfies(dag: &Dag, var: VarId, v: &Value, state: &mut Scorer<f64>) -> bool {
+        dag.try_move(&0.5, var, v, state, |after| after.scores()[0] == 1.0)
+    }
+
+    const FORMATS: [(u32, u32); 4] = [(5, 11), (8, 24), (11, 53), (15, 113)];
+
+    /// `solve_for` must nearly always satisfy an inequality whose operations it can invert.
+    #[test]
+    fn solve_for_satisfies_invertible_asserts() {
+        let formulas = [
+            "(fp.lt (fp.add RNE (fp.mul RNE x y) z) y)",
+            "(fp.geq (fp.div RNE y (fp.sub RNE x z)) z)",
+            "(not (fp.leq (fp.neg (fp.div RNE x z)) y))",
+            "(fp.gt z (fp.sub RNE y (fp.add RNE x x)))",
+            "(fp.leq (fp.abs x) (fp.abs (fp.add RNE y z)))",
+            "(fp.gt (fp.sqrt RNE x) (fp.abs z))",
+            "(fp.lt ((_ to_fp 11 53) RNE x) ((_ to_fp 11 53) RNE (fp.mul RNE y z)))",
+            "(or (fp.lt x (fp.add RNE y z)) (and (fp.gt x z) (fp.gt x y)))",
+            "(fp.lt (ite (fp.lt y z) (fp.add RNE x y) (fp.mul RNE x z)) y)",
+        ];
+        let mut rng = Rng::from_seed(11);
+        for f in formulas {
+            for (e, s) in FORMATS {
+                let (dag, [x, ..]) = xyz_dag(f, (e, s));
+                let (mut tried, mut solved) = (0, 0);
+                while tried < 200 {
+                    let mut state = xyz_state(&dag, [(); 3].map(|()| {
+                        let value = f64::from(rng.below(2001) as u32) / 8.0 - 125.0;
+                        FloatingPoint::real_from_f64(value, e, s)
+                    }));
+                    if state.scores()[0] == 1.0 {
+                        continue;
+                    }
+                    tried += 1;
+                    let values = dag.solve_for(0, x, &state, &mut rng);
+                    solved += usize::from(values.iter().any(|v| satisfies(&dag, x, v, &mut state)));
+                }
+                println!("{solved}/{tried} ({e}, {s}) {f}");
+                assert!(solved * 10 >= tried * 9, "only {solved} of {tried} solved in ({e}, {s}): {f}");
+            }
+        }
+    }
+
+    /// For one operation, `solve_for` must find a solution whenever there is one nearby.
+    #[test]
+    fn solve_for_is_complete_for_one_operation() {
+        let mut rng = Rng::from_seed(12);
+        for op in ["fp.add", "fp.sub", "fp.mul", "fp.div"] {
+            for rm in ["RNE", "RNA", "RTP", "RTN", "RTZ"] {
+                for operands in ["x y", "y x"] {
+                    for (e, s) in FORMATS {
+                        let (dag, [x, ..]) = xyz_dag(&format!("(fp.eq ({op} {rm} {operands}) z)"), (e, s));
+                        for _ in 0..60 {
+                            let [y, z] = [(); 2].map(|()| {
+                                let f = FloatingPoint::from_bitvec(&BitVec::random(e + s, &mut rng), e, s);
+                                if f.is_nan() { FloatingPoint::real_from_f64(1.5, e, s) } else { f }
+                            });
+                            let nan = FloatingPoint::nan(e, s);
+                            let mut state = xyz_state(&dag, [nan, y, z]);
+                            let values = dag.solve_for(0, x, &state, &mut rng);
+                            let Some(Value::FP(middle)) = values.first() else { continue };
+                            let mut exists = false;
+                            for n in -20..=20 {
+                                exists |= satisfies(&dag, x, &Value::FP(middle.step(n)), &mut state);
+                            }
+                            let found = values.iter().any(|v| satisfies(&dag, x, v, &mut state));
+                            assert_eq!(found, exists, "{op} {rm} {operands} ({e}, {s})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Only the branch an `ite` takes can be solved, even if both have the same value.
+    #[test]
+    fn solve_for_follows_the_taken_branch() {
+        let sixty_four = "(fp #b0 #b10000101 #b00000000000000000000000)";
+        let mut rng = Rng::from_seed(13);
+        let real = |v| FloatingPoint::real_from_f64(v, 8, 24);
+        for branches in ["(fp.mul RNE x x) (fp.add RNE x x)", "(fp.add RNE x x) (fp.mul RNE x x)"] {
+            for (y, z) in [(0.0, 1.0), (1.0, 0.0)] {
+                let (dag, [x, ..]) =
+                    xyz_dag(&format!("(fp.gt (ite (fp.lt y z) {branches}) {sixty_four})"), (8, 24));
+                // both branches are 4
+                let mut state = xyz_state(&dag, [real(2.0), real(y), real(z)]);
+                let values = dag.solve_for(0, x, &state, &mut rng);
+                assert!(values.iter().any(|v| satisfies(&dag, x, v, &mut state)), "{branches} {y} {z}");
+            }
+        }
+        // `x` is not in the branch that is taken
+        let (dag, [x, ..]) = xyz_dag("(fp.gt (ite (fp.lt y z) x y) z)", (8, 24));
+        let state = xyz_state(&dag, [real(0.0), real(1.0), real(1.0)]);
+        assert!(dag.solve_for(0, x, &state, &mut rng).is_empty());
+    }
+
+    #[test]
+    fn solve_for_rejects_what_does_not_depend_on_the_variable() {
+        let mut rng = Rng::from_seed(14);
+        let real = |v| FloatingPoint::real_from_f64(v, 8, 24);
+        for f in ["(fp.gt (fp.sub RNE x x) y)", "(fp.lt (fp.div RNE x x) z)"] {
+            let (dag, [x, ..]) = xyz_dag(f, (8, 24));
+            let state = xyz_state(&dag, [real(2.0), real(1.0), real(0.0)]);
+            assert!(dag.solve_for(0, x, &state, &mut rng).is_empty(), "{f}");
+        }
     }
 }
