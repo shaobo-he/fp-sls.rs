@@ -12,6 +12,7 @@ use crate::rng::Rng;
 use crate::sexp::Sexp;
 use rug::float::Round;
 use rug::{Float, Integer, Rational};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// The five SMT-LIB rounding-mode constants (used to enumerate `RoundingMode`
@@ -41,7 +42,48 @@ pub struct FloatingPoint {
     pub exp_width: u32,
     /// Significand width *including* the hidden bit.
     pub sig_width: u32,
-    pub value: Float,
+    repr: Repr,
+}
+
+/// How a value is stored. `Float32` and `Float64` values use the hardware types,
+/// whose round-to-nearest-even arithmetic is IEEE-correct, so the common case needs
+/// no MPFR. NaNs are always stored as the canonical one. `Big` holds every other
+/// format, and values that still have to be rounded into their format.
+#[derive(Clone, Debug)]
+enum Repr {
+    F32(f32),
+    F64(f64),
+    Big(Box<Float>),
+}
+use Repr::{Big, F32, F64};
+
+fn f32_repr(x: f32) -> Repr {
+    F32(if x.is_nan() { f32::NAN } else { x })
+}
+fn f64_repr(x: f64) -> Repr {
+    F64(if x.is_nan() { f64::NAN } else { x })
+}
+
+/// Evaluate `$e` with `$x` bound to the stored number, whatever its type.
+macro_rules! with_value {
+    ($fp:expr, $x:ident => $e:expr) => {
+        match &$fp.repr {
+            F32($x) => $e,
+            F64($x) => $e,
+            Big($x) => $e,
+        }
+    };
+}
+
+/// Compare two stored numbers with `$op`.
+macro_rules! compare {
+    ($a:expr, $op:tt, $b:expr) => {
+        match (&$a.repr, &$b.repr) {
+            (F32(a), F32(b)) => a $op b,
+            (F64(a), F64(b)) => a $op b,
+            _ => $a.to_big() $op $b.to_big(),
+        }
+    };
 }
 
 impl PartialEq for FloatingPoint {
@@ -50,7 +92,11 @@ impl PartialEq for FloatingPoint {
             && self.sig_width == other.sig_width
             // IEEE total order: distinguishes ±0 and treats NaN == NaN, which is
             // the right notion of "structurally identical" for a stored value.
-            && self.value.total_cmp(&other.value) == Ordering::Equal
+            && match (&self.repr, &other.repr) {
+                (F32(a), F32(b)) => a.to_bits() == b.to_bits(),
+                (F64(a), F64(b)) => a.to_bits() == b.to_bits(),
+                _ => self.to_big().total_cmp(&other.to_big()) == Ordering::Equal,
+            }
     }
 }
 
@@ -139,10 +185,50 @@ fn scale_ratio(num: &Integer, den: &Integer, scale: i64) -> (Integer, Integer) {
 
 impl FloatingPoint {
     pub fn new(exp_width: u32, sig_width: u32, value: Float) -> FloatingPoint {
-        FloatingPoint {
-            exp_width,
-            sig_width,
-            value,
+        let native = match (exp_width, sig_width) {
+            (8, 24) => Some(f32_repr(value.to_f32())).filter(|r| matches!(r, F32(x) if value.is_nan() || value == *x)),
+            (11, 53) => Some(f64_repr(value.to_f64())).filter(|r| matches!(r, F64(x) if value.is_nan() || value == *x)),
+            _ => None,
+        };
+        // A value outside the format's range stays big until it is rounded.
+        let repr = native.unwrap_or_else(|| Big(Box::new(value)));
+        FloatingPoint { exp_width, sig_width, repr }
+    }
+
+    fn native(repr: Repr) -> FloatingPoint {
+        let (exp_width, sig_width) = match repr {
+            F32(_) => (8, 24),
+            F64(_) => (11, 53),
+            Big(_) => unreachable!("not a hardware format"),
+        };
+        FloatingPoint { exp_width, sig_width, repr }
+    }
+
+    /// The value from its IEEE bits, for the hardware formats.
+    fn from_native_bits(bits: u64, exp_width: u32, sig_width: u32) -> Option<FloatingPoint> {
+        match (exp_width, sig_width) {
+            (8, 24) => Some(FloatingPoint::native(f32_repr(f32::from_bits(bits as u32)))),
+            (11, 53) => Some(FloatingPoint::native(f64_repr(f64::from_bits(bits)))),
+            _ => None,
+        }
+    }
+
+    /// The IEEE bits, for the hardware formats.
+    #[inline]
+    fn native_bits(&self) -> Option<u64> {
+        match &self.repr {
+            F32(x) => Some(x.to_bits() as u64),
+            F64(x) => Some(x.to_bits()),
+            Big(_) => None,
+        }
+    }
+
+    /// The value as an MPFR number of precision `sig_width`.
+    fn to_big(&self) -> Cow<'_, Float> {
+        match &self.repr {
+            F32(x) => Cow::Owned(fl(24, *x)),
+            F64(x) => Cow::Owned(fl(53, *x)),
+            Big(x) => Cow::Borrowed(x),
         }
     }
 
@@ -152,7 +238,11 @@ impl FloatingPoint {
     }
 
     fn special(exp_width: u32, sig_width: u32, v: f64) -> FloatingPoint {
-        FloatingPoint::new(exp_width, sig_width, fl(sig_width, v))
+        match (exp_width, sig_width) {
+            (8, 24) => FloatingPoint::native(f32_repr(v as f32)),
+            (11, 53) => FloatingPoint::native(f64_repr(v)),
+            _ => FloatingPoint::new(exp_width, sig_width, fl(sig_width, v)),
+        }
     }
 
     pub fn plus_inf(exp_width: u32, sig_width: u32) -> FloatingPoint {
@@ -173,18 +263,22 @@ impl FloatingPoint {
     // ----- predicates -----
 
     pub fn is_nan(&self) -> bool {
-        self.value.is_nan()
+        with_value!(self, x => x.is_nan())
     }
     pub fn is_infinity(&self) -> bool {
-        self.value.is_infinite()
+        with_value!(self, x => x.is_infinite())
     }
     pub fn is_zero(&self) -> bool {
-        self.value.is_zero()
+        match &self.repr {
+            F32(x) => *x == 0.0,
+            F64(x) => *x == 0.0,
+            Big(x) => x.is_zero(),
+        }
     }
 
     /// `(bigfloat-signbit v)` — 1 if the sign bit is set (incl. -0, -NaN).
     fn signbit(&self) -> u32 {
-        if self.value.is_sign_negative() {
+        if with_value!(self, x => x.is_sign_negative()) {
             1
         } else {
             0
@@ -196,7 +290,7 @@ impl FloatingPoint {
         if self.is_zero() {
             self.signbit() == 0
         } else {
-            self.value.is_sign_positive() && !self.is_nan()
+            with_value!(self, x => x.is_sign_positive()) && !self.is_nan()
         }
     }
 
@@ -205,7 +299,7 @@ impl FloatingPoint {
         if self.is_zero() {
             self.signbit() == 1
         } else {
-            self.value.is_sign_negative() && !self.is_nan()
+            with_value!(self, x => x.is_sign_negative()) && !self.is_nan()
         }
     }
 
@@ -228,29 +322,37 @@ impl FloatingPoint {
     // ----- comparisons (compare values; NaN-involving compares are false) -----
 
     pub fn fp_eq(&self, o: &FloatingPoint) -> bool {
-        self.value == o.value
+        compare!(self, ==, o)
     }
     pub fn fp_lt(&self, o: &FloatingPoint) -> bool {
-        self.value < o.value
+        compare!(self, <, o)
     }
     pub fn fp_gt(&self, o: &FloatingPoint) -> bool {
-        self.value > o.value
+        compare!(self, >, o)
     }
     pub fn fp_le(&self, o: &FloatingPoint) -> bool {
-        self.value <= o.value
+        compare!(self, <=, o)
     }
     pub fn fp_ge(&self, o: &FloatingPoint) -> bool {
-        self.value >= o.value
+        compare!(self, >=, o)
     }
 
     // ----- sign-only arithmetic (exact, no renormalization) -----
 
     pub fn fpabs(&self) -> FloatingPoint {
-        FloatingPoint::new(self.exp_width, self.sig_width, self.value.clone().abs())
+        match &self.repr {
+            F32(x) => FloatingPoint::native(f32_repr(x.abs())),
+            F64(x) => FloatingPoint::native(f64_repr(x.abs())),
+            Big(x) => FloatingPoint::new(self.exp_width, self.sig_width, Float::clone(x).abs()),
+        }
     }
 
     pub fn fpneg(&self) -> FloatingPoint {
-        FloatingPoint::new(self.exp_width, self.sig_width, fl(self.prec(), -&self.value))
+        match &self.repr {
+            F32(x) => FloatingPoint::native(f32_repr(-x)),
+            F64(x) => FloatingPoint::native(f64_repr(-x)),
+            Big(x) => FloatingPoint::new(self.exp_width, self.sig_width, fl(self.prec(), -&**x)),
+        }
     }
 
     // ----- format limits -----
@@ -269,9 +371,37 @@ impl FloatingPoint {
 
     // ----- core arithmetic with renormalization -----
 
+    /// Compute `op` in the hardware format, if both operands are stored that way and
+    /// `round` is the hardware's rounding mode.
+    #[inline]
+    fn native_arith(&self, o: &FloatingPoint, round: Round, op: ArithOp) -> Option<FloatingPoint> {
+        if round != Round::Nearest {
+            return None;
+        }
+        macro_rules! compute {
+            ($a:expr, $b:expr) => {
+                match op {
+                    ArithOp::Add => $a + $b,
+                    ArithOp::Sub => $a - $b,
+                    ArithOp::Mul => $a * $b,
+                    ArithOp::Div => $a / $b,
+                    ArithOp::Sqrt => $a.sqrt(),
+                    ArithOp::Id => *$a,
+                }
+            };
+        }
+        match (&self.repr, &o.repr) {
+            (F32(a), F32(b)) => Some(FloatingPoint::native(f32_repr(compute!(a, b)))),
+            (F64(a), F64(b)) => Some(FloatingPoint::native(f64_repr(compute!(a, b)))),
+            _ => None,
+        }
+    }
+
     /// Compute `op` at precision `sig_width` with rounding `round`, then map the
     /// result into the format's exponent range.
     ///
+    /// `Float32` and `Float64` in round-to-nearest-even use the hardware
+    /// ([`FloatingPoint::native_arith`]); this describes the general path.
     /// The fast MPFR path is IEEE-correct for RNE/RTZ/RTP/RTN in the normal and
     /// overflow regimes: there the result is already exactly the format value. Two
     /// cases instead need an exact single rounding:
@@ -287,20 +417,23 @@ impl FloatingPoint {
     /// rebuilding `maximum_normal`/`maximum_subnormal` (→ Rational → gcd) per op,
     /// and the operand/rational work stays off the common (normal) hot path.
     fn arith(&self, o: &FloatingPoint, round: Round, op: ArithOp) -> FloatingPoint {
+        if let Some(result) = self.native_arith(o, round, op) {
+            return result;
+        }
+        let (a, b) = (self.to_big(), o.to_big());
         assert!(
-            self.value.prec() == o.value.prec()
-                && self.exp_width == o.exp_width
-                && self.sig_width == o.sig_width,
+            a.prec() == b.prec() && self.exp_width == o.exp_width && self.sig_width == o.sig_width,
             "invalid arithmetic operation"
         );
+        let (a, b) = (&*a, &*b);
         let p = self.prec();
         let result = match op {
-            ArithOp::Add => Float::with_val_round(p, &self.value + &o.value, round).0,
-            ArithOp::Sub => Float::with_val_round(p, &self.value - &o.value, round).0,
-            ArithOp::Mul => Float::with_val_round(p, &self.value * &o.value, round).0,
-            ArithOp::Div => Float::with_val_round(p, &self.value / &o.value, round).0,
-            ArithOp::Sqrt => Float::with_val_round(p, self.value.sqrt_ref(), round).0,
-            ArithOp::Id => Float::with_val_round(p, &self.value, round).0,
+            ArithOp::Add => Float::with_val_round(p, a + b, round).0,
+            ArithOp::Sub => Float::with_val_round(p, a - b, round).0,
+            ArithOp::Mul => Float::with_val_round(p, a * b, round).0,
+            ArithOp::Div => Float::with_val_round(p, a / b, round).0,
+            ArithOp::Sqrt => Float::with_val_round(p, a.sqrt_ref(), round).0,
+            ArithOp::Id => Float::with_val_round(p, a, round).0,
         };
         let emax = 1i32 << (self.exp_width - 1);
         // zero / ±∞ / NaN have no exponent and are already valid format values.
@@ -311,8 +444,8 @@ impl FloatingPoint {
         // Exact single-rounding path (rare): RNA, or a subnormal result. Only here
         // do we touch the operands — keeping `is_finite`/rational off the hot path.
         if (round == Round::AwayZero || exp < 3 - emax)
-            && self.value.is_finite()
-            && o.value.is_finite()
+            && a.is_finite()
+            && b.is_finite()
         {
             if let Some(rv) = self.exact_result(o, op) {
                 if rv != 0 {
@@ -345,15 +478,15 @@ impl FloatingPoint {
     /// within `2^-(2·sig+18)` of a grid midpoint without being exactly on it.
     fn exact_result(&self, o: &FloatingPoint, op: ArithOp) -> Option<Rational> {
         if let ArithOp::Sqrt = op {
-            return Float::with_val(2 * self.sig_width + 18, self.value.sqrt_ref()).to_rational();
+            return Float::with_val(2 * self.sig_width + 18, self.to_big().sqrt_ref()).to_rational();
         }
-        let a = self.value.to_rational()?;
+        let a = self.to_big().to_rational()?;
         Some(match op {
-            ArithOp::Add => a + o.value.to_rational()?,
-            ArithOp::Sub => a - o.value.to_rational()?,
-            ArithOp::Mul => a * o.value.to_rational()?,
+            ArithOp::Add => a + o.to_big().to_rational()?,
+            ArithOp::Sub => a - o.to_big().to_rational()?,
+            ArithOp::Mul => a * o.to_big().to_rational()?,
             ArithOp::Div => {
-                let b = o.value.to_rational()?;
+                let b = o.to_big().to_rational()?;
                 if b == 0 {
                     return None;
                 }
@@ -509,11 +642,20 @@ impl FloatingPoint {
     /// `(eval/fpconv fp dest-exp dest-sig)` in mode `round`. Rounds the exact
     /// source value once into the destination format (no double-rounding).
     pub fn fpconv(&self, dest_exp: u32, dest_sig: u32, round: Round) -> FloatingPoint {
+        match (&self.repr, (dest_exp, dest_sig)) {
+            (F32(_), (8, 24)) | (F64(_), (11, 53)) => return self.clone(),
+            // widening is exact in every mode
+            (F32(x), (11, 53)) => return FloatingPoint::native(f64_repr(f64::from(*x))),
+            (F64(x), (8, 24)) if round == Round::Nearest => {
+                return FloatingPoint::native(f32_repr(*x as f32))
+            }
+            _ => {}
+        }
         if self.is_nan() {
             return FloatingPoint::nan(dest_exp, dest_sig);
         }
         if self.is_infinity() {
-            return if self.value.is_sign_negative() {
+            return if self.signbit() == 1 {
                 FloatingPoint::minus_inf(dest_exp, dest_sig)
             } else {
                 FloatingPoint::plus_inf(dest_exp, dest_sig)
@@ -526,14 +668,14 @@ impl FloatingPoint {
         // destination precision is correct for RNE/RTZ/RTP/RTN in the normal and
         // overflow regimes; only RNA or a subnormal destination need an exact
         // single rounding (a wide→narrow convert can underflow into subnormals).
-        let result = Float::with_val_round(dest_sig, &self.value, round).0;
+        let result = Float::with_val_round(dest_sig, &*self.to_big(), round).0;
         let emax = 1i32 << (dest_exp - 1);
         let exp = match result.get_exp() {
             None => return FloatingPoint::new(dest_exp, dest_sig, result),
             Some(e) => e,
         };
         if round == Round::AwayZero || exp < 3 - emax {
-            if let Some(rv) = self.value.to_rational() {
+            if let Some(rv) = self.to_big().to_rational() {
                 if rv != 0 {
                     return FloatingPoint::round_rational_to_format(&rv, dest_exp, dest_sig, round);
                 }
@@ -582,7 +724,7 @@ impl FloatingPoint {
 
     /// `(bigfloat->flonum value)` — used by `fp->real`.
     pub fn to_f64(&self) -> f64 {
-        self.value.to_f64()
+        self.to_big().to_f64()
     }
 
     // ----- conversions to/from bit-vectors -----
@@ -601,6 +743,12 @@ impl FloatingPoint {
     /// `(BitVec->FloatingPoint bv exp sig)` — interpret IEEE bits.
     pub fn from_bitvec(bv: &BitVec, exp_width: u32, sig_width: u32) -> FloatingPoint {
         assert_eq!(bv.width, exp_width + sig_width, "Bit width doesn't match!");
+        if bv.width <= 64 {
+            let bits = bv.value.to_u64().expect("value fits its width");
+            if let Some(fp) = FloatingPoint::from_native_bits(bits, exp_width, sig_width) {
+                return fp;
+            }
+        }
         let prec = sig_width;
         let v = &bv.value;
         let sig_wo = sig_width - 1; // significand bits without hidden bit
@@ -639,6 +787,9 @@ impl FloatingPoint {
     pub fn to_bitvec(&self) -> BitVec {
         let exp_width = self.exp_width;
         let sig_width = self.sig_width;
+        if let Some(bits) = self.native_bits().filter(|_| !self.is_nan()) {
+            return BitVec::new(exp_width + sig_width, Integer::from(bits));
+        }
         let sig_wo = sig_width - 1;
         let exp_bias = &two_pow(exp_width - 1) - Integer::from(1);
         let sign_bit = self.signbit();
@@ -651,7 +802,7 @@ impl FloatingPoint {
         } else if self.is_zero() {
             sign_wrap(Integer::new())
         } else {
-            let (sig_signed, exp) = self.value.to_integer_exp().expect("finite nonzero");
+            let (sig_signed, exp) = self.to_big().to_integer_exp().expect("finite nonzero");
             let sig = sig_signed.abs();
             debug_assert!(sig >= two_pow(sig_wo) && sig < two_pow(sig_width));
             // normal threshold: exp >= (1 - bias) - sig_wo
@@ -671,6 +822,29 @@ impl FloatingPoint {
             sign_wrap(mag)
         };
         BitVec::new(exp_width + sig_width, value)
+    }
+
+    /// The value's position on the number line as a signed count of floats from zero
+    /// (both zeros are at 0), for the hardware formats. The value must not be NaN.
+    #[inline]
+    pub fn native_position(&self) -> Option<i64> {
+        let sign = 1u64 << (self.exp_width + self.sig_width - 1);
+        self.native_bits().map(|bits| {
+            if bits & sign == 0 {
+                bits as i64
+            } else {
+                -((bits & !sign) as i64)
+            }
+        })
+    }
+
+    /// Whether two values other than NaN have the same bits.
+    #[inline]
+    pub fn same_bits(&self, o: &FloatingPoint) -> bool {
+        match (self.native_bits(), o.native_bits()) {
+            (Some(a), Some(b)) => a == b && self.sig_width == o.sig_width,
+            _ => self.to_bitvec().bv_eq(&o.to_bitvec()),
+        }
     }
 
     /// `(FloatingPoint->FPConst fp)` — SMT-LIB constant for model printing.
@@ -741,6 +915,20 @@ impl FloatingPoint {
         ]
     }
 
+    /// The values that differ from this one in one of the bits `[l, h)`.
+    fn flip_bits(&self, l: u32, h: u32) -> Vec<FloatingPoint> {
+        let (e, s) = (self.exp_width, self.sig_width);
+        // Room for the ±1 or ×2/÷2 neighbors that callers add.
+        let mut flipped = Vec::with_capacity((h - l) as usize + 2);
+        if let Some(bits) = self.native_bits() {
+            flipped.extend((l..h).filter_map(|i| FloatingPoint::from_native_bits(bits ^ (1 << i), e, s)));
+        } else {
+            let bvs = self.to_bitvec().one_exchange_range(l, h);
+            flipped.extend(bvs.iter().map(|bv| FloatingPoint::from_bitvec(bv, e, s)));
+        }
+        flipped
+    }
+
     /// `(sig/± fp)` — ±1 on the underlying bit-vector.
     fn sig_pm(&self) -> Vec<FloatingPoint> {
         let br = self.to_bitvec();
@@ -787,25 +975,14 @@ impl FloatingPoint {
     /// `(get/fp-neighbor-exp fp)`.
     fn neighbor_exp(&self) -> Vec<FloatingPoint> {
         let sig_wo = self.sig_width - 1;
-        let mut flip: Vec<FloatingPoint> = self
-            .to_bitvec()
-            .one_exchange_range(sig_wo, sig_wo + self.exp_width)
-            .iter()
-            .map(|bv| FloatingPoint::from_bitvec(bv, self.exp_width, self.sig_width))
-            .collect();
+        let mut flip = self.flip_bits(sig_wo, sig_wo + self.exp_width);
         flip.extend(self.exp_pm());
         flip
     }
 
     /// `(get/fp-neighbor-sig fp)`.
     fn neighbor_sig(&self) -> Vec<FloatingPoint> {
-        let sig_wo = self.sig_width - 1;
-        let mut flip: Vec<FloatingPoint> = self
-            .to_bitvec()
-            .one_exchange_range(0, sig_wo)
-            .iter()
-            .map(|bv| FloatingPoint::from_bitvec(bv, self.exp_width, self.sig_width))
-            .collect();
+        let mut flip = self.flip_bits(0, self.sig_width - 1);
         flip.extend(self.sig_pm());
         flip
     }
@@ -1094,5 +1271,108 @@ mod tests {
             // |-x| = |x|
             assert_eq!(x.fpneg().fpabs().to_bitvec().value, x.fpabs().to_bitvec().value);
         }
+    }
+
+    /// Values that reach every case: specials, the ends of each range, and random bits.
+    fn sample_values(e: u32, s: u32, random: usize, rng: &mut Rng) -> Vec<FloatingPoint> {
+        let one = FloatingPoint::real_from_f64(1.0, e, s).to_bitvec().value;
+        let mut bits = vec![Integer::new(), Integer::from(1), Integer::from(2), Integer::from(3)];
+        for middle in [two_pow(s - 1), one, two_pow(e + s - 1) - two_pow(s - 1)] {
+            // around the smallest normal, one, and infinity
+            bits.extend((-2..=2).map(|d| Integer::from(&middle + d)));
+        }
+        bits.extend((0..random).map(|_| BitVec::random(e + s - 1, rng).value));
+        // small exponents, whose results are often subnormal or tied
+        bits.extend((0..random).map(|_| BitVec::random(s + 1, rng).value));
+        let mut values = Vec::new();
+        for b in bits {
+            let v = FloatingPoint::from_bitvec(&BitVec::new(e + s, b), e, s);
+            values.push(v.fpneg());
+            values.push(v);
+        }
+        values
+    }
+
+    /// Operations on hardware values must give what the MPFR path gives.
+    fn check_hardware_against_mpfr(random: usize, seed: u64) {
+        // the same number stored as an MPFR value, so that operations use MPFR
+        let big = |x: &FloatingPoint| FloatingPoint {
+            repr: Big(Box::new(x.to_big().into_owned())),
+            ..x.clone()
+        };
+        let modes = [Round::Nearest, Round::Zero, Round::Up, Round::Down, Round::AwayZero];
+        let mut rng = Rng::from_seed(seed);
+        for (e, s) in [(8, 24), (11, 53)] {
+            let values = sample_values(e, s, random, &mut rng);
+            for a in &values {
+                let x = big(a);
+                assert!(a.native_bits().is_some() && x.native_bits().is_none());
+                assert_eq!(*a, x);
+                assert_eq!(x, *a);
+                assert_eq!(a.fpneg(), x.fpneg());
+                assert_eq!(a.fpabs(), x.fpabs());
+                type Test = fn(&FloatingPoint) -> bool;
+                let tests: [Test; 7] = [
+                    FloatingPoint::is_nan,
+                    FloatingPoint::is_infinity,
+                    FloatingPoint::is_zero,
+                    FloatingPoint::is_positive,
+                    FloatingPoint::is_negative,
+                    FloatingPoint::is_normal,
+                    FloatingPoint::is_subnormal,
+                ];
+                assert!(tests.iter().all(|t| t(a) == t(&x)), "{a:?}");
+                if !a.is_nan() {
+                    assert_eq!(a.to_bitvec(), x.to_bitvec());
+                }
+                for ni in 1..=4 {
+                    let around = |v: &FloatingPoint| {
+                        let mut rng = Rng::from_seed(seed);
+                        if ni == 4 { v.extended_neighbors(&mut rng) } else { v.neighbors(ni, &mut rng) }
+                    };
+                    assert_eq!(around(a), around(&x), "neighbors {ni} of {a:?}");
+                }
+                for m in modes {
+                    assert_eq!(a.fpsqrt(m), x.fpsqrt(m), "sqrt {m:?} {a:?}");
+                    for (e2, s2) in [(5, 11), (8, 24), (11, 53), (15, 113)] {
+                        let (y, z) = (a.fpconv(e2, s2, m), x.fpconv(e2, s2, m));
+                        assert_eq!(y, z, "to_fp {e2} {s2} {m:?} {a:?}");
+                    }
+                }
+                for b in &values {
+                    let y = big(b);
+                    assert_eq!(
+                        (a.fp_eq(b), a.fp_lt(b), a.fp_gt(b), a.fp_le(b), a.fp_ge(b), a == b),
+                        (x.fp_eq(&y), x.fp_lt(&y), x.fp_gt(&y), x.fp_le(&y), x.fp_ge(&y), x == y),
+                        "{a:?} {b:?}"
+                    );
+                    if !a.is_nan() && !b.is_nan() {
+                        assert_eq!(a.same_bits(b), x.same_bits(&y), "{a:?} {b:?}");
+                    }
+                    for m in modes {
+                        assert_eq!(a.fpadd(b, m), x.fpadd(&y, m), "{a:?} + {b:?} {m:?}");
+                        assert_eq!(a.fpsub(b, m), x.fpsub(&y, m), "{a:?} - {b:?} {m:?}");
+                        assert_eq!(a.fpmul(b, m), x.fpmul(&y, m), "{a:?} * {b:?} {m:?}");
+                        assert_eq!(a.fpdiv(b, m), x.fpdiv(&y, m), "{a:?} / {b:?} {m:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_matches_mpfr() {
+        check_hardware_against_mpfr(20, 1);
+    }
+
+    /// `cargo test --release -- --ignored`: the same comparison on many more values.
+    #[test]
+    #[ignore = "slow"]
+    fn hardware_matches_mpfr_many() {
+        std::thread::scope(|threads| {
+            for seed in 2..12 {
+                threads.spawn(move || check_hardware_against_mpfr(100, seed));
+            }
+        });
     }
 }
