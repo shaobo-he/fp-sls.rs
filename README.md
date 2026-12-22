@@ -80,7 +80,7 @@ The module layout mirrors the Racket repository for traceability:
 | Rust | Racket | role |
 |------|--------|------|
 | `src/data/bitvec.rs` | `data/bit-vec.rkt` | bit-vectors, arithmetic, neighborhoods |
-| `src/data/fp.rs` | `data/fp.rkt` | IEEE floats (arbitrary format) over MPFR |
+| `src/data/fp.rs` | `data/fp.rkt` | IEEE floats (arbitrary format), in hardware or over MPFR |
 | `src/data/eval.rs` | `data/eval.rkt` | term evaluator |
 | `src/data/value.rs` | — | the `BV \| FP` runtime value |
 | `src/score.rs` | `score.rkt` | the scoring function |
@@ -94,6 +94,11 @@ The module layout mirrors the Racket repository for traceability:
 
 ### Key design decisions
 
+* **Hardware arithmetic for Float32 and Float64.** Values of these formats are
+  stored as `f32`/`f64`, and operations in `roundNearestTiesToEven` run on the
+  hardware, which rounds them as IEEE 754 requires. Every other rounding mode and
+  format uses the MPFR path below. Tests compare the hardware results with that path
+  and with an exact rational oracle.
 * **MPFR fast path with format-exact boundary rounding.** Racket's
   `math/bigfloat` is MPFR; the port uses `rug::Float` at the destination
   significand width for the common normal-result path. RNA and subnormal results
@@ -110,10 +115,13 @@ The module layout mirrors the Racket repository for traceability:
   formula — millions of `Sexp` nodes for deeply-unrolled benchmarks. `src/dag.rs`
   builds it once into a compact node array, resolving each `let` reference to a
   shared node id instead of re-expanding the tree (a 1.2 M-node tree collapses to
-  ~2,800 distinct nodes). The search scores moves against this DAG, mutating the
-  single live assignment in place — which removes a preprocessing memory blow-up
-  and makes the large `sin`/`gaussian` instances tractable. Scores are identical
-  to the recursive `score.rs` (a test cross-checks them).
+  ~2,800 distinct nodes), which removes a preprocessing memory blow-up and makes
+  the large `sin`/`gaussian` instances tractable. Scores are identical to the
+  recursive `score.rs` (a test cross-checks them).
+* **Incremental move scoring.** The search keeps the value and score of every DAG
+  node. Trying a move recomputes only the nodes above the changed variable, stops
+  where a value or score stays the same, and then undoes the changes. Before `sat`
+  is reported, the whole formula is evaluated again from scratch with exact scores.
 
 ## Addressing `TODOs.md`
 
@@ -250,7 +258,8 @@ exactly 1.
 
 Unlike the Racket original (which ignored the rounding-mode argument and always
 rounded to nearest), the evaluator **honors the rounding mode** of every FP
-operation. The normal-result fast path uses MPFR for
+operation. Float32 and Float64 use the hardware for `roundNearestTiesToEven`. The
+normal-result fast path for everything else uses MPFR for
 `roundNearestTiesToEven`, `roundTowardZero`, and
 `roundToward{Positive,Negative}`. Because MPFR's away-from-zero mode is
 directed rather than nearest-ties-away, `roundNearestTiesToAway` uses the
@@ -269,7 +278,8 @@ one-ULP double-rounding error inherited from OL1V3R. An executable Isabelle/HOL
 reference model and IEEE soundness development live in
 [`isabelle/`](isabelle/README.md). The theorems establish the HOL model's
 correctness; refinement from the compiled Rust/Rug implementation remains a
-separate proof obligation.
+separate proof obligation. They do not cover the hardware arithmetic, which is
+tested instead.
 
 ## Limitations
 
