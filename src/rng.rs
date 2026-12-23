@@ -27,6 +27,11 @@ impl Rng {
         self.inner.gen::<f64>() < p
     }
 
+    /// Uniform in `[0, 1)`.
+    pub fn unit(&mut self) -> f64 {
+        self.inner.gen()
+    }
+
     /// Uniform index in `[0, n)`. Mirrors `(random n)`.
     pub fn below(&mut self, n: usize) -> usize {
         debug_assert!(n > 0);

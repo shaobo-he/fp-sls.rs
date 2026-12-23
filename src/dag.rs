@@ -805,6 +805,20 @@ impl Dag {
         s: &Scorer<S>,
         rng: &mut Rng,
     ) -> Option<FloatingPoint> {
+        let (side, bound, direction, gap) = self.violated_atom(i, var, s, rng)?;
+        self.invert(side, bound.step(direction * gap), var, s, rng)
+    }
+
+    /// An unsatisfied FP comparison in assert `i` that depends on `var`: the side to move,
+    /// the value of the other side, and where the side must lie: below (-1), at (0) or above
+    /// (1) that value, and by how many floats.
+    fn violated_atom<'s, S: ScoreNum>(
+        &self,
+        i: usize,
+        var: VarId,
+        s: &'s Scorer<S>,
+        rng: &mut Rng,
+    ) -> Option<(Id, &'s FloatingPoint, i64, i64)> {
         let mut id = self.roots[i];
         while let Node::And(ch) | Node::Or(ch) = &self.nodes[id as usize] {
             let unsatisfied = |k: Id| s.scr[k as usize].as_ref().is_some_and(|x| *x < S::one());
@@ -840,8 +854,7 @@ impl Dag {
             (Atom::FpEq | Atom::Eq, true) => (if rng.coin_flip(0.5) { 1 } else { -1 }, 1),
             (Atom::BvUlt, _) => return None,
         };
-        let direction = if move_left { direction } else { -direction };
-        self.invert(side, bound.step(direction * gap), var, s, rng)
+        Some((side, bound, if move_left { direction } else { -direction }, gap))
     }
 
     /// A value for `var` that should give node `id` the value `target`.
@@ -859,23 +872,8 @@ impl Dag {
             if target.is_nan() {
                 return None;
             }
-            let (op, ch) = match &self.nodes[id as usize] {
-                Node::Var(_) => return Some(target),
-                Node::Ite(cond, a, b) => {
-                    // as in `node_value`, the condition holds iff its score is one
-                    id = if s.scr[*cond as usize] == Some(S::one()) { *a } else { *b };
-                    if !self.uses(id, var) {
-                        return None;
-                    }
-                    continue;
-                }
-                Node::Term(op, ch) => (*op, ch),
-                _ => return None,
-            };
-            let k = match ch[..] {
-                [a, b] if self.uses(a, var) && self.uses(b, var) => rng.below(2),
-                [a, _] if !self.uses(a, var) => 1,
-                _ => 0,
+            let Some((op, ch, k)) = self.operand(&mut id, var, s, rng)? else {
+                return Some(target);
             };
             let Value::FP(old) = value(ch[k]) else {
                 return None;
@@ -907,6 +905,159 @@ impl Dag {
                 Op::ToFp(..) => x.fpconv(old.exp_width, old.sig_width, RNE),
                 _ => return None,
             };
+            id = ch[k];
+        }
+    }
+
+    /// One step down from term `id` towards `var`: the operation, its operands, and the
+    /// index of the one to follow. `Some(None)` if `id` is `var` itself. Skips over `ite`s by
+    /// setting `id` to the branch they take.
+    #[allow(clippy::type_complexity)]
+    fn operand<S: ScoreNum>(
+        &self,
+        id: &mut Id,
+        var: VarId,
+        s: &Scorer<S>,
+        rng: &mut Rng,
+    ) -> Option<Option<(Op, &[Id], usize)>> {
+        loop {
+            match &self.nodes[*id as usize] {
+                Node::Var(_) => return Some(None),
+                Node::Ite(cond, a, b) => {
+                    // as in `node_value`, the condition holds iff its score is one
+                    *id = if s.scr[*cond as usize] == Some(S::one()) { *a } else { *b };
+                    if !self.uses(*id, var) {
+                        return None;
+                    }
+                }
+                Node::Term(op, ch) => {
+                    let k = match ch[..] {
+                        [a, b] if self.uses(a, var) && self.uses(b, var) => rng.below(2),
+                        [a, _] if !self.uses(a, var) => 1,
+                        _ => 0,
+                    };
+                    return Some(Some((*op, ch, k)));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Like [`Dag::solve_for`], but inverts each operation with its rounding, and for all
+    /// values that satisfy the comparison instead of one. Every operation is monotone in
+    /// each operand (`x / y` and `x * x` on either side of zero), so the operands that give
+    /// a range of results are a range again, which bisection over the floats finds
+    /// ([`preimage`]). If no operand reaches the results, the search goes on with the two
+    /// neighboring floats between which the operation jumps over them. The result is
+    /// approximate if `var` occurs more than once, and it does not tell the two zeros apart,
+    /// which `=` does.
+    ///
+    /// Returns the end of the final range that is nearest to the current value, a random
+    /// value inside, and the other end.
+    pub fn solve_range<S: ScoreNum>(
+        &self,
+        i: usize,
+        var: VarId,
+        s: &Scorer<S>,
+        rng: &mut Rng,
+    ) -> Vec<Value> {
+        let Some((lo, hi)) = self.violated_atom(i, var, s, rng).and_then(|atom| {
+            let (side, bound, direction, gap) = atom;
+            let (at, gap, inf) = (bound.position()?, i128::from(gap), infinity(bound)?);
+            let range = match direction {
+                0 => (at, at),
+                1 => (at + gap, inf),
+                _ => (-inf, at - gap),
+            };
+            // `x > oo` has no solution
+            (range.0 <= range.1).then(|| self.invert_range(side, range, var, s, rng))?
+        }) else {
+            return Vec::new();
+        };
+        let Value::FP(old) = self.var_value(var, s) else {
+            return Vec::new();
+        };
+        let (near, far) = match old.position() {
+            Some(p) if p > midpoint(lo, hi) => (hi, lo),
+            _ => (lo, hi),
+        };
+        let inside = lo + ((hi as f64 - lo as f64) * rng.unit()) as i128;
+        let mut positions = vec![near, inside.clamp(lo, hi), far];
+        positions.dedup();
+        let value = |p| Value::FP(FloatingPoint::at_position(p, old.exp_width, old.sig_width));
+        positions.into_iter().map(value).collect()
+    }
+
+    /// The range of `var` that gives node `id` a value in `target`. Ranges are pairs of
+    /// [positions](FloatingPoint::position), both ends included.
+    fn invert_range<S: ScoreNum>(
+        &self,
+        mut id: Id,
+        mut target: (i128, i128),
+        var: VarId,
+        s: &Scorer<S>,
+        rng: &mut Rng,
+    ) -> Option<(i128, i128)> {
+        let value = |id: Id| s.val[id as usize].as_ref().expect("child value");
+        loop {
+            let Some((op, ch, k)) = self.operand(&mut id, var, s, rng)? else {
+                return Some(target);
+            };
+            let Value::FP(old) = value(ch[k]) else {
+                return None;
+            };
+            let inf = infinity(old)?;
+            let (all, below, above) = ((-inf, inf), (-inf, -1), (0, inf));
+            let square = ch.len() == 2 && ch[0] == ch[1];
+            // The other operand, unless there is none.
+            let other = if ch.len() == 1 || square { None } else { Some(value(ch[1 - k]).as_fp()) };
+            if other.is_some_and(|y| y.is_nan() || y.is_infinity()) {
+                return None;
+            }
+            let first = k == 0;
+            let up = other.is_none_or(|y| !y.is_negative());
+            // Where the operation is monotone in the operand, and whether it increases there.
+            let pieces = match op {
+                // `x - x` and `x / x` do not depend on `x` (NaN aside)
+                Op::FpSub(_) | Op::FpDiv(_) if square => return None,
+                Op::FpMul(_) | Op::FpDiv(_) if other.is_some_and(|y| y.is_zero()) => return None,
+                Op::FpAdd(_) | Op::ToFp(..) => vec![(all, true)],
+                Op::FpSub(_) => vec![(all, first)],
+                Op::FpNeg => vec![(all, false)],
+                Op::FpMul(_) if !square => vec![(all, up)],
+                Op::FpDiv(_) if first => vec![(all, up)],
+                Op::FpDiv(_) => vec![(below, !up), (above, !up)],
+                Op::FpMul(_) | Op::FpAbs => vec![(below, false), (above, true)],
+                Op::FpSqrt(_) => vec![(above, true)],
+                _ => return None,
+            };
+            let result = |position: i128| {
+                let x = &FloatingPoint::at_position(position, old.exp_width, old.sig_width);
+                let y = other.unwrap_or(x);
+                let (a, b) = if first { (x, y) } else { (y, x) };
+                let result = match op {
+                    Op::FpAdd(r) => a.fpadd(b, r.round()),
+                    Op::FpSub(r) => a.fpsub(b, r.round()),
+                    Op::FpMul(r) => a.fpmul(b, r.round()),
+                    Op::FpDiv(r) => a.fpdiv(b, r.round()),
+                    Op::FpSqrt(r) => x.fpsqrt(r.round()),
+                    Op::FpNeg => x.fpneg(),
+                    Op::FpAbs => x.fpabs(),
+                    Op::ToFp(r, e, s) => x.fpconv(e, s, r.round()),
+                    _ => unreachable!("handled above"),
+                };
+                result.position().expect("no NaN for these operands")
+            };
+            // The piece of the current value if it reaches the target, or else another one.
+            let position = old.position();
+            let current = pieces.iter().position(|&((lo, hi), _)| {
+                position.is_some_and(|p| lo <= p && p <= hi)
+            });
+            let current = current.unwrap_or_else(|| rng.below(pieces.len()));
+            let solve = |&(domain, up): &((i128, i128), bool)| preimage(domain, up, target, result);
+            target = solve(&pieces[current]).or_else(|jump| {
+                pieces.iter().find_map(|piece| solve(piece).ok()).ok_or(jump)
+            }).unwrap_or_else(|jump| jump);
             id = ch[k];
         }
     }
@@ -1025,6 +1176,50 @@ impl Dag {
             Op::FpIsInfinite => Value::BV(BitVec::from_bool(fp(0).is_infinity())),
             Op::ToFp(r, e, s) => Value::FP(fp(0).fpconv(e, s, r.round())),
         }
+    }
+}
+
+/// The position of infinity in the format of `x`.
+fn infinity(x: &FloatingPoint) -> Option<i128> {
+    FloatingPoint::plus_inf(x.exp_width, x.sig_width).position()
+}
+
+/// Halfway between two positions, rounded down. Their difference can overflow.
+fn midpoint(lo: i128, hi: i128) -> i128 {
+    (lo >> 1) + (hi >> 1) + (lo & hi & 1)
+}
+
+/// The positions in `domain` where the monotone `f` lies in `target`. If there are none, the
+/// two neighbors between which `f` jumps over the target, or the end of the domain that
+/// comes nearest to it, as an error.
+fn preimage(
+    domain: (i128, i128),
+    increasing: bool,
+    target: (i128, i128),
+    f: impl Fn(i128) -> i128,
+) -> Result<(i128, i128), (i128, i128)> {
+    // The first position in the domain where `holds`, or the one after its end.
+    let first = |holds: &dyn Fn(i128) -> bool| {
+        let (mut lo, mut hi) = (domain.0, domain.1 + 1);
+        while lo < hi {
+            let mid = midpoint(lo, hi);
+            if holds(f(mid)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    let (start, end) = if increasing {
+        (first(&|y| y >= target.0), first(&|y| y > target.1) - 1)
+    } else {
+        (first(&|y| y <= target.1), first(&|y| y < target.0) - 1)
+    };
+    if start <= end {
+        Ok((start, end))
+    } else {
+        Err((end.max(domain.0), start.min(domain.1)))
     }
 }
 
@@ -1296,6 +1491,78 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// For one operation, `solve_range` must return the whole range of solutions around its
+    /// first value, and a solution whenever there is one. Checked against all values of a
+    /// format with 7 bits.
+    #[test]
+    fn solve_range_is_exact_for_one_operation() {
+        let (e, s) = (3, 4);
+        let inf = infinity(&FloatingPoint::initialize(e, s)).unwrap();
+        let mut rng = Rng::from_seed(15);
+        let mut terms: Vec<String> = ["(fp.neg x)", "(fp.abs x)", "x"].map(String::from).to_vec();
+        for rm in ["RNE", "RNA", "RTP", "RTN", "RTZ"] {
+            for op in ["fp.add", "fp.sub", "fp.mul", "fp.div"] {
+                terms.extend(["x y", "y x"].map(|operands| format!("({op} {rm} {operands})")));
+            }
+            terms.extend([format!("(fp.add {rm} x x)"), format!("(fp.mul {rm} x x)"), format!("(fp.sqrt {rm} x)")]);
+        }
+        let mut solved = 0;
+        for term in terms {
+            for atom in ["(fp.leq T z)", "(fp.lt z T)", "(fp.eq T z)", "(not (fp.lt T z))", "(not (fp.eq z T))"] {
+                let (dag, [x, ..]) = xyz_dag(&atom.replace('T', &term), (e, s));
+                for _ in 0..150 {
+                    let position = |rng: &mut Rng| rng.below(2 * inf as usize + 1) as i128 - inf;
+                    let value = |p| FloatingPoint::at_position(p, e, s);
+                    let [old, y, z] = [(); 3].map(|()| value(position(&mut rng)));
+                    let mut state = xyz_state(&dag, [old, y, z]);
+                    if state.scores()[0] == 1.0 {
+                        continue;
+                    }
+                    let holds: Vec<bool> = (-inf..=inf)
+                        .map(|p| satisfies(&dag, x, &Value::FP(value(p)), &mut state))
+                        .collect();
+                    let positions: Vec<i128> = dag
+                        .solve_range(0, x, &state, &mut rng)
+                        .iter()
+                        .map(|v| v.as_fp().position().unwrap())
+                        .collect();
+                    let (Some(lo), Some(hi)) = (positions.iter().min(), positions.iter().max()) else {
+                        continue; // the result does not depend on `x`, or `z` is an infinity
+                    };
+                    let at = |p: i128| holds.get((p + inf) as usize).copied().unwrap_or(false);
+                    let context = format!("{atom} {term} {positions:?} {holds:?}");
+                    if atom != "(not (fp.eq z T))" {
+                        assert_eq!(at(*lo), holds.contains(&true), "{context}");
+                    }
+                    if at(*lo) {
+                        solved += 1;
+                        assert!((*lo..=*hi).all(at), "{context}");
+                        // zero separates the two pieces of `x / y`, `x * x` and `abs`
+                        assert!(!at(lo - 1) || *lo == 0, "{context}");
+                        assert!(!at(hi + 1) || *hi == -1, "{context}");
+                    }
+                }
+            }
+        }
+        assert!(solved > 5_000, "only {solved} cases");
+    }
+
+    /// The solutions of `x + y = y` other than zero come from rounding.
+    #[test]
+    fn solve_range_uses_rounding() {
+        let mut rng = Rng::from_seed(16);
+        for (e, s) in [(8, 24), (11, 53), (15, 113)] {
+            let (dag, [x, ..]) = xyz_dag("(= (fp.add RNE x y) y)", (e, s));
+            let one = FloatingPoint::real_from_f64(1.0, e, s);
+            let mut state = xyz_state(&dag, [one.clone(), one.clone(), one]);
+            let values = dag.solve_range(0, x, &state, &mut rng);
+            // the largest `x` that is rounded away
+            let half_ulp = FloatingPoint::real_from_f64(0.5f64.powi(s as i32), e, s);
+            assert_eq!(values[0], Value::FP(half_ulp));
+            assert!(values.iter().all(|v| satisfies(&dag, x, v, &mut state)));
         }
     }
 
