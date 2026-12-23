@@ -25,6 +25,7 @@ fn params(step: usize) -> Params {
         stats: false,
         f64_score: false,
         solve_moves: false,
+        solve_ranges: false,
     }
 }
 
@@ -111,12 +112,19 @@ fn vns_and_heuristics_also_solve() {
     let formula = prepare_formula(&cmds);
     let var_info = get_var_info(&cmds);
 
-    for (f64_score, solve_moves) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (f64_score, solve_moves, solve_ranges) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
         let mut rng = Rng::from_seed(1);
         let init = fp_sls::sls::initialize_assignment(&var_info);
-        let params = Params { f64_score, solve_moves, ..params(20_000) };
+        let params = Params { f64_score, solve_moves, solve_ranges, ..params(20_000) };
         let r = sls_vns(&var_info, &formula, &params, init, &mut rng);
-        assert!(r.is_sat(), "vns failed (f64_score {f64_score}, solve_moves {solve_moves})");
+        assert!(r.is_sat(), "vns failed ({f64_score}, {solve_moves}, {solve_ranges})");
         if let SolveResult::Sat(m) = r {
             assert_model_valid(&path, &m);
         }

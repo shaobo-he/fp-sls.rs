@@ -63,6 +63,9 @@ pub struct Params {
     /// satisfies a random unsatisfied assertion, instead of randomizing the whole
     /// assignment. `--solve-moves`.
     pub solve_moves: bool,
+    /// Like `solve_moves`, but choose among all values that satisfy the assertion
+    /// ([`Dag::solve_range`]), and prefer values that do. `--solve-ranges`.
+    pub solve_ranges: bool,
 }
 
 // ---------- assignment construction ----------
@@ -257,13 +260,15 @@ const SOLVE_RANDOM: f64 = 0.1;
 
 /// The `--solve-moves` step at a local optimum: pick a random unsatisfied assertion and,
 /// among the values that should satisfy it for one of its variables, the one that leaves
-/// the best score, even if that is lower than now. Falls back to a random value for one
-/// variable. `None` if the assertion has no variables.
+/// the best score, even if that is lower than now. With `ranges` (`--solve-ranges`), values
+/// that do satisfy it come first. Falls back to a random value for one variable. `None` if
+/// the assertion has no variables.
 fn solve_move<S: ScoreNum>(
     dag: &Dag,
     c: &S,
     state: &mut Scorer<S>,
     rng: &mut Rng,
+    ranges: bool,
 ) -> Option<(VarId, Value)> {
     let open: Vec<usize> =
         (0..dag.num_asserts()).filter(|&i| state.scores()[i] < S::one()).collect();
@@ -275,14 +280,22 @@ fn solve_move<S: ScoreNum>(
     if vars.is_empty() {
         return None;
     }
-    let mut best: Option<(S, VarId, Value)> = None;
+    let mut best: Option<((bool, S), VarId, Value)> = None;
     if !rng.coin_flip(SOLVE_RANDOM) {
         for &var in vars {
-            for value in dag.solve_for(target, var, state, rng) {
+            let values = if ranges {
+                dag.solve_range(target, var, state, rng)
+            } else {
+                dag.solve_for(target, var, state, rng)
+            };
+            for value in values {
                 if value == *dag.var_value(var, state) {
                     continue;
                 }
-                let score = dag.try_move(c, var, &value, state, |after| average(after.scores()));
+                let score = dag.try_move(c, var, &value, state, |after| {
+                    let satisfied = ranges && after.scores()[target] >= S::one();
+                    (satisfied, average(after.scores()))
+                });
                 if best.as_ref().is_none_or(|(s, ..)| score > *s) {
                     best = Some((score, var, value));
                 }
@@ -356,8 +369,11 @@ fn sls_vns_with<S: ScoreNum>(
             }
             None if ni < nc => ni += 1, // same assignment, next neighborhood
             None => {
-                let solved =
-                    if params.solve_moves { solve_move(&dag, c, &mut state, rng) } else { None };
+                let solved = if params.solve_moves || params.solve_ranges {
+                    solve_move(&dag, c, &mut state, rng, params.solve_ranges)
+                } else {
+                    None
+                };
                 match solved {
                     Some(mv) => apply_move(&dag, c, &mut state, &mut assignment, mv),
                     None => {

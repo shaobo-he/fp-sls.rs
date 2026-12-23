@@ -27,6 +27,8 @@ struct Options {
     vns: bool,
     heuristics: bool,
     solve_moves: bool,
+    solve_ranges: bool,
+    relax_real_model: bool,
     simplify: bool,
     elim_eqs: bool,
     print_models: bool,
@@ -48,6 +50,8 @@ impl Default for Options {
             vns: false,
             heuristics: false,
             solve_moves: false,
+            solve_ranges: false,
+            relax_real_model: false,
             simplify: true,
             elim_eqs: false,
             print_models: false,
@@ -71,9 +75,13 @@ options:
   --step <n>                 number of search steps                [default 200]
   --initialize-with-random   start from random values (else all 0s)
   --try-real-models          seed search from a Z3 real-relaxation model
+  --relax-real-model         with --try-real-models: if the relaxation is unsat, leave
+                             out the assertions that contradict each other
   --vns                      use variable-neighborhood search
   --solve-moves              with --vns: when stuck, solve an unsatisfied assertion
                              for one variable instead of randomizing all
+  --solve-ranges             like --solve-moves, but consider all values that satisfy
+                             the assertion, and take rounding into account
   --heuristics               use the paper's heuristics (UCB + PAWS weights + restarts)
   --no-simplify              skip the default z3 simplification (jfs-opt equivalent)
   --elim-eqs                 also preprocess with Z3's solve-eqs tactic
@@ -156,6 +164,8 @@ fn parse_args() -> Result<Options, String> {
             "--vns" => opts.vns = true,
             "--heuristics" => opts.heuristics = true,
             "--solve-moves" => opts.solve_moves = true,
+            "--solve-ranges" => opts.solve_ranges = true,
+            "--relax-real-model" => opts.relax_real_model = true,
             "--no-simplify" => opts.simplify = false,
             "--simplify" => opts.simplify = true,
             "--elim-eqs" => opts.elim_eqs = true,
@@ -174,8 +184,16 @@ fn parse_args() -> Result<Options, String> {
             }
         }
     }
-    if opts.solve_moves && (!opts.vns || opts.heuristics) {
-        return Err("--solve-moves needs --vns and does not work with --heuristics".into());
+    for (on, name) in [(opts.solve_moves, "--solve-moves"), (opts.solve_ranges, "--solve-ranges")] {
+        if on && (!opts.vns || opts.heuristics) {
+            return Err(format!("{name} needs --vns and does not work with --heuristics"));
+        }
+    }
+    if opts.solve_moves && opts.solve_ranges {
+        return Err("--solve-ranges replaces --solve-moves".into());
+    }
+    if opts.relax_real_model && !opts.try_real_models {
+        return Err("--relax-real-model needs --try-real-models".into());
     }
     Ok(opts)
 }
@@ -282,7 +300,7 @@ fn solve(
     };
     if opts.try_real_models {
         let raw_cmds = read_all(&std::fs::read_to_string(&input_file).unwrap_or_default());
-        if let Some(real) = z3::get_real_model(&raw_cmds, &var_info) {
+        if let Some(real) = z3::get_real_model(&raw_cmds, &var_info, opts.relax_real_model) {
             initial = real;
         }
     }
@@ -295,6 +313,7 @@ fn solve(
         stats: opts.stats,
         f64_score: opts.f64_score,
         solve_moves: opts.solve_moves,
+        solve_ranges: opts.solve_ranges,
     };
 
     // Run the chosen strategy on a (possibly mode-substituted) formula.

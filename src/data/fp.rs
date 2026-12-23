@@ -859,6 +859,33 @@ impl FloatingPoint {
         FloatingPoint::from_bitvec(&BitVec::new(e + s, bits), e, s)
     }
 
+    /// The value's position on the number line as a signed count of floats from zero (both
+    /// zeros are at 0). `None` for NaN, and for formats wider than 128 bits.
+    pub fn position(&self) -> Option<i128> {
+        if self.is_nan() {
+            return None;
+        }
+        if let Some(position) = self.native_position() {
+            return Some(position.into());
+        }
+        let bits = self.to_bitvec().value;
+        let sign = two_pow(self.exp_width + self.sig_width - 1);
+        if self.is_negative() { &sign - bits } else { bits }.to_i128()
+    }
+
+    /// The value at a [`position`](Self::position) that is not beyond the infinities.
+    pub fn at_position(position: i128, exp_width: u32, sig_width: u32) -> FloatingPoint {
+        let width = exp_width + sig_width;
+        let bits = position.unsigned_abs() | u128::from(position < 0) << (width - 1);
+        match FloatingPoint::from_native_bits(bits as u64, exp_width, sig_width) {
+            Some(value) => value,
+            None => {
+                let bits = BitVec::new(width, Integer::from(bits));
+                FloatingPoint::from_bitvec(&bits, exp_width, sig_width)
+            }
+        }
+    }
+
     /// Whether two values other than NaN have the same bits.
     #[inline]
     pub fn same_bits(&self, o: &FloatingPoint) -> bool {

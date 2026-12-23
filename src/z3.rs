@@ -39,9 +39,9 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
 const Z3_TIMEOUT_SECS: u32 = 60;
 const Z3_MEMORY_MB: u32 = 2048;
 
-fn run_z3(path: &std::path::Path) -> std::io::Result<String> {
+fn run_z3(path: &std::path::Path, timeout_secs: u32) -> std::io::Result<String> {
     let out = Command::new("z3")
-        .arg(format!("-T:{Z3_TIMEOUT_SECS}"))
+        .arg(format!("-T:{timeout_secs}"))
         .arg(format!("-memory:{Z3_MEMORY_MB}"))
         .arg(path)
         .output()?;
@@ -119,40 +119,27 @@ fn model_to_assignment(defs: &[Sexp]) -> HashMapRat {
 type HashMapRat = std::collections::HashMap<String, Rational>;
 
 /// `(get-real-model file)` — solve the real relaxation and parse Z3's model.
-pub fn get_real_model(cmds: &[Sexp], var_info: &VarInfo) -> Option<Assignment> {
-    // Build the real relaxation and ask for a model.
-    // `FP_SLS_DUMP_REAL=<path>` dumps the NRA script there (and keeps it) for
-    // inspection / external solver comparison.
-    let dump = std::env::var("FP_SLS_DUMP_REAL").ok();
-    let path = match dump.as_deref() {
-        Some(p) => std::path::PathBuf::from(p),
-        None => temp_path("real"),
-    };
-    {
-        let mut f = std::fs::File::create(&path).ok()?;
-        for cmd in cmds {
-            let real = fp_to_real(&remove_fpconst(cmd));
-            writeln!(f, "{real}").ok()?;
+///
+/// Rounding can satisfy constraints that contradict each other over the reals, such as
+/// `a + b = a` and `b != 0`. With `relax`, if the relaxation is unsat, the asserts of an
+/// unsat core are left out and the rest is solved again, until it has a model. So the model
+/// satisfies, up to rounding, all asserts that are not part of a contradiction.
+pub fn get_real_model(cmds: &[Sexp], var_info: &VarInfo, relax: bool) -> Option<Assignment> {
+    let start = std::time::Instant::now();
+    let mut script: Vec<Sexp> = cmds.iter().map(|cmd| fp_to_real(&remove_fpconst(cmd))).collect();
+    let mut forms = run_real(&script, false, Z3_TIMEOUT_SECS)?;
+    if relax && answers(&forms, "unsat") {
+        script = with_cores(script);
+        while answers(&forms, "unsat") {
+            let left = u64::from(Z3_TIMEOUT_SECS).checked_sub(start.elapsed().as_secs())?;
+            forms = run_real(&script, true, left.max(1) as u32)?;
+            if answers(&forms, "unsat") {
+                let core = forms.get(1)?.as_list().filter(|core| !core.is_empty())?;
+                script.retain(|cmd| assert_name(cmd).is_none_or(|name| !core.contains(name)));
+            }
         }
-        writeln!(f, "(get-model)").ok()?;
     }
-    let t0 = std::time::Instant::now();
-    let output = run_z3(&path).ok()?;
-    if let Some(p) = &dump {
-        let head = read_all(&output)
-            .first()
-            .map(|f| format!("{f}"))
-            .unwrap_or_else(|| "<no output>".into());
-        eprintln!(
-            "[real-model] z3 {:.1}s -> {head}  (dumped {p})",
-            t0.elapsed().as_secs_f64()
-        );
-    } else {
-        let _ = std::fs::remove_file(&path);
-    }
-
-    let forms = read_all(&output);
-    if forms.first().map(|f| f.is_sym("sat")) != Some(true) {
+    if !answers(&forms, "sat") {
         return None;
     }
     // Accept either `(model (define-fun …) …)` or a bare `((define-fun …) …)`.
@@ -165,6 +152,117 @@ pub fn get_real_model(cmds: &[Sexp], var_info: &VarInfo) -> Option<Assignment> {
     };
     let real_model = model_to_assignment(&defs);
     Some(real_model_to_fp_model(&real_model, var_info))
+}
+
+fn answers(forms: &[Sexp], what: &str) -> bool {
+    forms.first().is_some_and(|f| f.is_sym(what))
+}
+
+/// Run Z3 on a script over the reals. Its answer is followed by a model if it is `sat`, and
+/// by an unsat core if it is `unsat` and `cores` is set.
+fn run_real(script: &[Sexp], cores: bool, timeout_secs: u32) -> Option<Vec<Sexp>> {
+    // `FP_SLS_DUMP_REAL=<path>` dumps the NRA script there (and keeps it) for
+    // inspection / external solver comparison.
+    let dump = std::env::var("FP_SLS_DUMP_REAL").ok();
+    let path = match dump.as_deref() {
+        Some(p) => std::path::PathBuf::from(p),
+        None => temp_path("real"),
+    };
+    {
+        let mut f = std::fs::File::create(&path).ok()?;
+        for cmd in script {
+            writeln!(f, "{cmd}").ok()?;
+        }
+        if cores {
+            writeln!(f, "(get-unsat-core)").ok()?;
+        }
+        writeln!(f, "(get-model)").ok()?;
+    }
+    let t0 = std::time::Instant::now();
+    let output = run_z3(&path, timeout_secs).ok()?;
+    let mut forms = read_all(&output);
+    if cores {
+        // the one of the two commands that does not fit the answer fails
+        forms.retain(|f| f.head_sym() != Some("error"));
+    }
+    if let Some(p) = &dump {
+        let head = forms.first().map(|f| format!("{f}")).unwrap_or_else(|| "<no output>".into());
+        eprintln!("[real-model] z3 {:.1}s -> {head}  (dumped {p})", t0.elapsed().as_secs_f64());
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+    Some(forms)
+}
+
+/// Prepare a script over the reals for unsat cores: name its asserts, and add that no
+/// divisor is zero. Z3 gives `x / 0` any value, whereas in floating point it is an infinity
+/// or NaN, so a model that divides by zero would be a poor start.
+fn with_cores(script: Vec<Sexp>) -> Vec<Sexp> {
+    let option = [":produce-unsat-cores", "true"].map(Sexp::sym);
+    let mut result = vec![Sexp::List([vec![Sexp::sym("set-option")], option.to_vec()].concat())];
+    let mut divisors = Vec::new();
+    for (i, cmd) in script.into_iter().enumerate() {
+        match cmd {
+            Sexp::List(mut items) if items.len() == 2 && items[0].is_sym("assert") => {
+                let body = items.pop().expect("assert body");
+                collect_divisors(&body, &mut Vec::new(), &mut divisors);
+                let name = Sexp::sym(format!("fp-sls!{i}"));
+                items.push(Sexp::List(vec![Sexp::sym("!"), body, Sexp::sym(":named"), name]));
+                result.push(Sexp::List(items));
+            }
+            Sexp::List(items) if items.first().is_some_and(|h| h.is_sym("check-sat")) => {
+                for divisor in std::mem::take(&mut divisors) {
+                    let is_zero = Sexp::List(vec![Sexp::sym("="), divisor, Sexp::int(0u32)]);
+                    let nonzero = Sexp::List(vec![Sexp::sym("not"), is_zero]);
+                    result.push(Sexp::List(vec![Sexp::sym("assert"), nonzero]));
+                }
+                result.push(Sexp::List(items));
+            }
+            other => result.push(other),
+        }
+    }
+    result
+}
+
+/// The name that [`with_cores`] gave an assert.
+fn assert_name(cmd: &Sexp) -> Option<&Sexp> {
+    let [head, Sexp::List(named)] = cmd.as_list()? else { return None };
+    (head.is_sym("assert") && named.first()?.is_sym("!")).then(|| named.get(3))?
+}
+
+/// Add the divisors in `s` to `out`, except those that use a `let` variable (`bound`), which
+/// would have no meaning outside, and numbers.
+fn collect_divisors(s: &Sexp, bound: &mut Vec<Sexp>, out: &mut Vec<Sexp>) {
+    let Sexp::List(items) = s else { return };
+    if let [head, Sexp::List(bindings), body] = &items[..] {
+        if head.is_sym("let") {
+            let outside = bound.len();
+            for binding in bindings {
+                collect_divisors(binding, bound, out);
+            }
+            bound.extend(bindings.iter().filter_map(|b| b.as_list()?.first().cloned()));
+            collect_divisors(body, bound, out);
+            bound.truncate(outside);
+            return;
+        }
+    }
+    if let [head, _, divisor] = &items[..] {
+        if head.is_sym("/") && !is_number(divisor) && !mentions(divisor, bound) && !out.contains(divisor) {
+            out.push(divisor.clone());
+        }
+    }
+    items.iter().for_each(|item| collect_divisors(item, bound, out));
+}
+
+fn is_number(s: &Sexp) -> bool {
+    matches!(s, Sexp::Int(_)) || s.as_sym().is_some_and(|t| parse_number(t).is_some())
+}
+
+fn mentions(s: &Sexp, names: &[Sexp]) -> bool {
+    match s {
+        Sexp::List(items) => items.iter().any(|item| mentions(item, names)),
+        _ => names.contains(s),
+    }
 }
 
 /// `(real-model->fp-model real-model var-info)` — overlaid onto the all-zero
@@ -224,7 +322,7 @@ fn apply_z3_tactic(path: &str, tactic: &str, tag: &str) -> std::io::Result<std::
     let tactic_file = temp_path(&format!("{tag}-in"));
     std::fs::write(&tactic_file, format!("{stripped}\n(apply {tactic})\n"))?;
     // If z3 is unavailable, transparently fall back to the original file.
-    let output = match run_z3(&tactic_file) {
+    let output = match run_z3(&tactic_file, Z3_TIMEOUT_SECS) {
         Ok(o) => o,
         Err(_) => {
             let _ = std::fs::remove_file(&tactic_file);
@@ -278,4 +376,31 @@ pub fn simplify_jfs(path: &str) -> std::io::Result<std::path::PathBuf> {
 /// `(eliminate-eqs file)` — run Z3's `solve-eqs` tactic.
 pub fn eliminate_eqs(path: &str) -> std::io::Result<std::path::PathBuf> {
     apply_z3_tactic(path, "solve-eqs", "solveeqs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsat_core_script_names_asserts_and_excludes_zero_divisors() {
+        let script = with_cores(read_all(
+            "(declare-fun x () Real)
+             (assert (< (/ 1 x) (/ x 2.0)))
+             (assert (let ((a!1 (/ x (+ x 1)))) (= (/ a!1 a!1) (/ a!1 x))))
+             (check-sat)",
+        ));
+        let expected = read_all(
+            "(set-option :produce-unsat-cores true)
+             (declare-fun x () Real)
+             (assert (! (< (/ 1 x) (/ x 2.0)) :named fp-sls!1))
+             (assert (! (let ((a!1 (/ x (+ x 1)))) (= (/ a!1 a!1) (/ a!1 x))) :named fp-sls!2))
+             (assert (not (= x 0)))
+             (assert (not (= (+ x 1) 0)))
+             (check-sat)",
+        );
+        assert_eq!(script, expected);
+        let names: Vec<_> = script.iter().filter_map(assert_name).map(Sexp::to_string).collect();
+        assert_eq!(names, ["fp-sls!1", "fp-sls!2"]);
+    }
 }

@@ -42,9 +42,13 @@ fp-sls [options] <file.smt2>
   --step <n>                 number of search steps                [default 200]
   --initialize-with-random   start from random values (else all 0s)
   --try-real-models          seed search from a Z3 real-relaxation model
+  --relax-real-model         with --try-real-models: if the relaxation is unsat, leave
+                             out the assertions that contradict each other
   --vns                      use variable-neighborhood search
   --solve-moves              with --vns: when stuck, solve an unsatisfied assertion
                              for one variable instead of randomizing all
+  --solve-ranges             like --solve-moves, but consider all values that satisfy
+                             the assertion, and take rounding into account
   --heuristics               use the paper's heuristics (UCB + PAWS + restarts)
   --no-simplify              skip the default z3 simplification (jfs-opt equivalent)
   --elim-eqs                 also preprocess with Z3's solve-eqs tactic
@@ -59,6 +63,19 @@ operations between the variable and the comparison as if they were exact and als
 trying the two neighboring floats. It takes the value that leaves the best score, even
 if that is lower than before. 10% of the time, or if nothing can be inverted, it gives
 one variable a random value instead. Without the option the search is unchanged.
+
+`--solve-ranges` replaces `--solve-moves` by a more precise version. It inverts each
+operation together with its rounding, and for every value that satisfies the assertion
+instead of one, which bisection over the floats makes possible for any monotone
+operation. For example, `x + y = y` holds for every `x` up to half an ulp of `y`, not only
+for zero. The search tries the end of the range nearest to the current value, a random
+value inside, and the other end, and prefers those that do satisfy the assertion.
+
+Such constraints have no solution over the reals if `x` must not be zero, so
+`--try-real-models` finds no starting point. With `--relax-real-model`, FP-SLS then asks Z3
+for an unsat core, leaves out its assertions, and repeats this until the rest has a
+solution, all within the usual time limit for Z3. The search starts there and has to
+satisfy only the assertions that were left out.
 
 It prints `sat` (optionally followed by the model) or `unknown`. As an
 incomplete solver it never reports `unsat`.
